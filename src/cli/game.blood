@@ -1,0 +1,66 @@
+/// Game files: loads a ROM into a console and keeps its save memory in a `.srm` file next to it.
+namespace snes.cli
+
+pub struct Game {
+    pub title: str,
+    pub machine: snes.machine.Machine,
+    priv save_path: str,
+    /// Save memory as it is in the file.
+    priv stored: Vec<u8>,
+}
+
+/// Loads the game at `path`. Says what is wrong and gives none when it is not a game.
+pub fn load(path: str) -> Option<Game> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = std.sys.Fs.read(path)?
+    let rom = file[snes.cart.copier_bytes(file)..file.len()]
+    let header = try { snes.cart.parse(rom)? } catch {
+        snes.cart.CartError.TooSmall => { std.sys.Stdio.write_out("$path: too small for a game\n")?; return .None }
+        snes.cart.CartError.NoHeader => { std.sys.Stdio.write_out("$path: no game header found\n")?; return .None }
+    }
+    std.sys.Stdio.write_out("${header.title}: ${header.mapping}, ${rom.len() / 1024} KiB\n")?
+    if header.chipset & 0x0F >= 3 {
+        std.sys.Stdio.write_out("This game uses an extra chip that is not emulated. It may not run.\n")?
+    }
+    .Some(Game {
+        title: header.title.clone(),
+        machine: snes.machine.Machine.new(rom, header),
+        save_path: save_path(path),
+        stored: Vec.new<u8>(),
+    })
+}
+
+/// `path` with its ending replaced by `.srm`.
+pub fn save_path(path: str) -> str {
+    let end = path.len()
+    for i in 0..path.len() {
+        match path.byte(i) {
+            '.' => end = i,
+            '/' => end = path.len(),
+            _ => {}
+        }
+    }
+    "${path[0..end]}.srm"
+}
+
+/// Reads the save file, if there is one. False when it does not fit the game, so that it is not overwritten.
+pub fn Game.load_save(mut g: Game) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if g.machine.sys.save.len() > 0 && std.sys.Fs.exists(g.save_path)? {
+        let data = std.sys.Fs.read(g.save_path)?
+        if data.len() != g.machine.sys.save.len() {
+            std.sys.Stdio.write_out("${g.save_path}: ${data.len()} bytes, but the game needs ${g.machine.sys.save.len()}. Move it away first.\n")?
+            return false
+        }
+        g.machine.sys.save = data
+    }
+    g.stored = g.machine.sys.save.clone()
+    true
+}
+
+/// Writes the save file when the game has changed its save memory.
+pub fn Game.store_save(mut g: Game) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if g.machine.sys.save == g.stored { return }
+    let half = "${g.save_path}.tmp"
+    std.sys.Fs.write(half, g.machine.sys.save)?
+    std.sys.Fs.rename(half, g.save_path)?
+    g.stored = g.machine.sys.save.clone()
+}

@@ -1,0 +1,120 @@
+/// Runs a game without a window: `run ROM [--frames N] [--shot FILE.ppm] [--sound FILE.wav] [--hold BUTTONS]`.
+/// BUTTONS is a list such as `start+a`; it is held for the second half of every second.
+namespace snes.cli.run
+
+priv struct Options {
+    rom: str = "",
+    frames: u64 = 60,
+    shot: str = "",
+    sound: str = "",
+    hold: u64 = 0,
+}
+
+priv fn number(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= '0' && b <= '9' { n = n * 10 + (b - '0').to_u64() }
+    }
+    n
+}
+
+priv fn buttons(s: str) -> u64 {
+    let all: u64 = 0
+    for name in s.split("+") {
+        all = all | match name {
+            "a" => snes.machine.A,
+            "b" => snes.machine.B,
+            "x" => snes.machine.X,
+            "y" => snes.machine.Y,
+            "l" => snes.machine.L,
+            "r" => snes.machine.R,
+            "start" => snes.machine.START,
+            "select" => snes.machine.SELECT,
+            "up" => snes.machine.UP,
+            "down" => snes.machine.DOWN,
+            "left" => snes.machine.LEFT,
+            "right" => snes.machine.RIGHT,
+            _ => 0,
+        }
+    }
+    all
+}
+
+priv fn options(args: [str]) -> Options {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let value = if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        i += 2
+        match args[i - 2] {
+            "--frames" => o.frames = number(value),
+            "--shot" => o.shot = value,
+            "--sound" => o.sound = value,
+            "--hold" => o.hold = buttons(value),
+            name => { o.rom = name.clone(); i -= 1 }
+        }
+    }
+    o
+}
+
+/// The picture as a binary PPM file.
+pub fn picture(p: snes.ppu.Ppu) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    put_text(mut out, "P6 ${snes.ppu.WIDTH} ${p.lines() * 2} 255\n")
+    for i in 0..snes.ppu.WIDTH * p.lines() * 2 {
+        let c = p.frame[i]
+        out.push((c >> 16).to_u8())
+        out.push((c >> 8).to_u8())
+        out.push(c.to_u8())
+    }
+    out
+}
+
+/// Stereo 16-bit samples at 32 kHz as a WAV file.
+pub fn wave(samples: [i16]) -> Vec<u8> {
+    let size = samples.len() * 2
+    let out = Vec.new<u8>()
+    put_text(mut out, "RIFF")
+    put32(mut out, size + 36)
+    put_text(mut out, "WAVEfmt ")
+    // Header size 16, format 1, 2 channels, rate, bytes a second, 4 bytes a frame, 16 bits.
+    for v in [16u64, 0x20001, 32000, 128000, 0x100004] { put32(mut out, v) }
+    put_text(mut out, "data")
+    put32(mut out, size)
+    for s in samples {
+        out.push(s.to_u8())
+        out.push((s >> 8).to_u8())
+    }
+    out
+}
+
+priv fn put_text(mut out: Vec<u8>, s: str) {
+    for i in 0..s.len() { out.push(s.byte(i)) }
+}
+
+priv fn put32(mut out: Vec<u8>, v: u64) {
+    for i in 0..4u64 { out.push((v >> i * 8).to_u8()) }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let o = options(std.os.args())
+        if o.rom.len() == 0 {
+            std.sys.Stdio.write_out("usage: run ROM [--frames N] [--shot FILE.ppm] [--sound FILE.wav] [--hold a+start]\n")?
+            return 2
+        }
+        let .Some(game) = snes.cli.load(o.rom)? else { return 1 }
+        let m = game.machine
+        let began = std.sys.Clock.now()
+        for i in 0..o.frames {
+            m.sys.pads[0] = if i % 60 >= 30 { o.hold } else { 0 }
+            m.run_frame()
+        }
+        let took = (std.sys.Clock.now() - began) / 1_000_000
+        std.sys.Stdio.write_out("${o.frames} frames in $took ms, pc ${m.cpu.pb}:${m.cpu.pc}\n")?
+        if o.shot.len() > 0 { std.sys.Fs.write(o.shot, picture(m.sys.ppu))? }
+        if o.sound.len() > 0 { std.sys.Fs.write(o.sound, wave(m.sys.apu.samples))? }
+        0
+    }
+}
