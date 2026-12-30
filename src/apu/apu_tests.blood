@@ -1,0 +1,53 @@
+namespace snes.apu
+
+priv const RATE: i64 = 21_477_272
+
+/// Runs until port 0 shows `v`, and says whether it did within a tenth of a second.
+priv fn answers(mut a: Apu, v: u8) -> bool {
+    for _ in 0..2000 {
+        if a.read(0) == v { return true }
+        a.run(1000, RATE)
+    }
+    false
+}
+
+/// Sends `program` to $0300 the way games do, then starts it.
+priv fn upload(mut a: Apu, program: [u8]) {
+    assert answers(mut a, 0xAA)
+    assert a.read(1) == 0xBB
+    a.write(1, 1)
+    a.write(2, 0x00)
+    a.write(3, 0x03)
+    a.write(0, 0xCC)
+    assert answers(mut a, 0xCC)
+    for i in 0..program.len() {
+        a.write(1, program[i])
+        a.write(0, i.to_u8())
+        assert answers(mut a, i.to_u8())
+    }
+    a.write(1, 0)
+    a.write(0, (program.len() + 1).to_u8())
+}
+
+test "the boot program loads and starts a program" {
+    let a = Apu.new()
+    // MOV $F4,#$5A; BRA self
+    upload(mut a, [0x8F, 0x5A, 0xF4, 0x2F, 0xFE])
+    assert answers(mut a, 0x5A)
+}
+
+test "a timer counts at 8 kHz" {
+    let a = Apu.new()
+    // MOV $FA,#80; MOV $F1,#1; loop: MOV A,$FD; BEQ loop; INC X; MOV $F4,X; BRA loop
+    upload(mut a, [0xCD, 0x00, 0x8F, 80, 0xFA, 0x8F, 1, 0xF1, 0xE4, 0xFD, 0xF0, 0xFC, 0x3D, 0xD8, 0xF4, 0x2F, 0xF7])
+    assert answers(mut a, 1)
+    a.run(RATE.to_u64() / 2, RATE)
+    assert a.read(0) == 51
+}
+
+test "makes 32000 samples a second" {
+    let a = Apu.new()
+    a.run(RATE.to_u64(), RATE)
+    let pairs = a.samples.len() / 2
+    assert pairs >= 31999 && pairs <= 32001
+}

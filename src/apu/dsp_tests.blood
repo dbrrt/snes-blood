@@ -1,0 +1,81 @@
+namespace snes.dsp
+
+priv fn poke(mut d: Dsp, regs: [(u64, u8)]) {
+    for r in regs { d.write(r.0, r.1) }
+}
+
+/// A loud square-ish loop at $1000, played by voice 0 at its natural pitch.
+priv fn playing(mut ram: Vec<u8>) -> Dsp {
+    let d = Dsp.new()
+    ram[0x0200] = 0x00
+    ram[0x0201] = 0x10
+    ram[0x0202] = 0x00
+    ram[0x0203] = 0x10
+    ram[0x1000] = 0xC3
+    for i in 1..9u64 { ram[0x1000 + i] = 0x77 }
+    poke(mut d, [(0x5D, 2), (0x00, 127), (0x01, 64), (0x0C, 127), (0x1C, 127), (0x03, 0x10), (0x07, 127), (0x6C, 0x20)])
+    d.write(0x4C, 1)
+    d
+}
+
+test "the interpolation table matches known entries of the chip" {
+    let g = gauss_table()
+    assert g[0] == 0
+    assert g[16] == 1
+    assert g[255] == 0x172
+    assert g[256] == 0x176
+    assert g[511] == 0x519
+}
+
+test "decodes a block without a filter" {
+    let ram = Vec.filled<u8>(0x10000, 0)
+    ram[0x100] = 0x40
+    ram[0x101] = 0x1F
+    ram[0x102] = 0x7
+    let v = Voice { block: 0x100 }
+    decode(mut v, ram, 0x40)
+    assert v.ring[0] == 16
+    assert v.ring[1] == -16
+    assert v.ring[2] == 0
+    assert v.ring[3] == 112
+}
+
+test "a voice sounds after key on and stops after key off" {
+    let ram = Vec.filled<u8>(0x10000, 0)
+    let d = playing(mut ram)
+    for _ in 0..100 { d.sample(mut ram) }
+    assert d.left > 10000
+    assert d.right > 5000 && d.right < d.left
+    assert d.read(0x7C) == 1
+    assert d.read(0x08) == 127
+    d.write(0x5C, 1)
+    for _ in 0..300 { d.sample(mut ram) }
+    assert d.left == 0
+    assert d.read(0x08) == 0
+}
+
+test "echo is heard after its delay" {
+    let ram = Vec.filled<u8>(0x10000, 0)
+    let d = playing(mut ram)
+    poke(mut d, [(0x0C, 0), (0x1C, 0), (0x6C, 0), (0x6D, 0x40), (0x7D, 1), (0x4D, 1), (0x2C, 127), (0x7F, 127)])
+    for _ in 0..400 { d.sample(mut ram) }
+    assert d.left == 0
+    for _ in 0..400 { d.sample(mut ram) }
+    assert d.left > 1000
+}
+
+test "noise swings both ways" {
+    let ram = Vec.filled<u8>(0x10000, 0)
+    let d = playing(mut ram)
+    d.write(0x3D, 1)
+    d.write(0x6C, 0x3F)
+    let low: i64 = 0
+    let high: i64 = 0
+    for _ in 0..500 {
+        d.sample(mut ram)
+        if d.left < low { low = d.left }
+        if d.left > high { high = d.left }
+    }
+    assert low < -10000
+    assert high > 10000
+}

@@ -1,0 +1,502 @@
+/// SPC700, the sound processor. One call runs one instruction and returns its cycles.
+namespace snes.spc
+
+pub trait Memory {
+    fn read(mut b: Self, at: u64) -> u8
+    fn write(mut b: Self, at: u64, v: u8)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Spc {
+    pub a: u64 = 0,
+    pub x: u64 = 0,
+    pub y: u64 = 0,
+    pub sp: u64 = 0xEF,
+    pub pc: u64 = 0,
+    pub n: bool = false,
+    pub v: bool = false,
+    pub p: bool = false,
+    pub b: bool = false,
+    pub h: bool = false,
+    pub i: bool = false,
+    pub z: bool = false,
+    pub c: bool = false,
+    pub stopped: bool = false,
+}
+
+/// Cycles per opcode. A taken branch adds two.
+priv const CYCLES: [u8; 256] = [
+    2, 8, 4, 5, 3, 4, 3, 6, 2, 6, 5, 4, 5, 4, 6, 8,
+    2, 8, 4, 5, 4, 5, 5, 6, 5, 5, 6, 5, 2, 2, 4, 6,
+    2, 8, 4, 5, 3, 4, 3, 6, 2, 6, 5, 4, 5, 4, 5, 2,
+    2, 8, 4, 5, 4, 5, 5, 6, 5, 5, 6, 5, 2, 2, 3, 8,
+    2, 8, 4, 5, 3, 4, 3, 6, 2, 6, 4, 4, 5, 4, 6, 6,
+    2, 8, 4, 5, 4, 5, 5, 6, 5, 5, 4, 5, 2, 2, 4, 3,
+    2, 8, 4, 5, 3, 4, 3, 6, 2, 6, 4, 4, 5, 4, 5, 5,
+    2, 8, 4, 5, 4, 5, 5, 6, 5, 5, 5, 5, 2, 2, 3, 6,
+    2, 8, 4, 5, 3, 4, 3, 6, 2, 6, 5, 4, 5, 2, 4, 5,
+    2, 8, 4, 5, 4, 5, 5, 6, 5, 5, 5, 5, 2, 2, 12, 5,
+    3, 8, 4, 5, 3, 4, 3, 6, 2, 6, 4, 4, 5, 2, 4, 4,
+    2, 8, 4, 5, 4, 5, 5, 6, 5, 5, 5, 5, 2, 2, 3, 4,
+    3, 8, 4, 5, 4, 5, 4, 7, 2, 5, 6, 4, 5, 2, 4, 9,
+    2, 8, 4, 5, 5, 6, 6, 7, 4, 5, 5, 5, 2, 2, 6, 3,
+    2, 8, 4, 5, 3, 4, 3, 6, 2, 4, 5, 3, 4, 3, 4, 3,
+    2, 8, 4, 5, 4, 5, 5, 6, 3, 4, 5, 4, 2, 2, 4, 3,
+]
+
+priv fn bit(on: bool, at: u64) -> u64 { if on { 1u64 << at } else { 0 } }
+
+pub fn Spc.status(s: Spc) -> u64 {
+    bit(s.n, 7) | bit(s.v, 6) | bit(s.p, 5) | bit(s.b, 4)
+        | bit(s.h, 3) | bit(s.i, 2) | bit(s.z, 1) | bit(s.c, 0)
+}
+
+pub fn Spc.set_status(mut s: Spc, v: u64) {
+    s.n = v & 0x80 != 0
+    s.v = v & 0x40 != 0
+    s.p = v & 0x20 != 0
+    s.b = v & 0x10 != 0
+    s.h = v & 0x08 != 0
+    s.i = v & 0x04 != 0
+    s.z = v & 0x02 != 0
+    s.c = v & 0x01 != 0
+}
+
+// Memory
+
+priv fn fetch<M: Memory>(mut s: Spc, mut m: M) -> u64 {
+    let v = m.read(s.pc).to_u64()
+    s.pc = (s.pc + 1) & 0xFFFF
+    v
+}
+
+priv fn fetch16<M: Memory>(mut s: Spc, mut m: M) -> u64 {
+    let lo = fetch(mut s, mut m)
+    lo | fetch(mut s, mut m) << 8
+}
+
+/// Address of `off` in the direct page, which is page 0 or 1.
+priv fn dp(s: Spc, off: u64) -> u64 { bit(s.p, 8) | off & 0xFF }
+
+priv fn word<M: Memory>(mut m: M, lo: u64, hi: u64) -> u64 {
+    let v = m.read(lo).to_u64()
+    v | m.read(hi).to_u64() << 8
+}
+
+priv fn put<M: Memory>(mut m: M, at: u64, v: u64) { m.write(at, v.to_u8()) }
+
+@overflow(wrap)
+priv fn push<M: Memory>(mut s: Spc, mut m: M, v: u64) {
+    put(mut m, 0x100 | s.sp, v)
+    s.sp = (s.sp - 1) & 0xFF
+}
+
+priv fn pull<M: Memory>(mut s: Spc, mut m: M) -> u64 {
+    s.sp = (s.sp + 1) & 0xFF
+    m.read(0x100 | s.sp).to_u64()
+}
+
+priv fn push16<M: Memory>(mut s: Spc, mut m: M, v: u64) {
+    push(mut s, mut m, v >> 8)
+    push(mut s, mut m, v)
+}
+
+priv fn pull16<M: Memory>(mut s: Spc, mut m: M) -> u64 {
+    let lo = pull(mut s, mut m)
+    lo | pull(mut s, mut m) << 8
+}
+
+// Arithmetic
+
+priv fn nz(mut s: Spc, v: u64) -> u64 {
+    let r = v & 0xFF
+    s.n = r & 0x80 != 0
+    s.z = r == 0
+    r
+}
+
+priv fn add(mut s: Spc, a: u64, b: u64) -> u64 {
+    let r = a + b + bit(s.c, 0)
+    s.c = r > 0xFF
+    s.h = (a ^ b ^ r) & 0x10 != 0
+    s.v = ~(a ^ b) & (a ^ r) & 0x80 != 0
+    nz(mut s, r)
+}
+
+priv fn compare(mut s: Spc, a: u64, b: u64) {
+    s.c = a >= b
+    let _ = nz(mut s, a + 256 - b)
+}
+
+/// OR, AND, EOR, CMP, ADC, SBC. `CMP` gives its left side back.
+priv fn apply(mut s: Spc, kind: u64, a: u64, b: u64) -> u64 {
+    match kind {
+        0 => nz(mut s, a | b),
+        1 => nz(mut s, a & b),
+        2 => nz(mut s, a ^ b),
+        3 => { compare(mut s, a, b); a }
+        4 => add(mut s, a, b),
+        _ => add(mut s, a, b ^ 0xFF),
+    }
+}
+
+/// ASL, ROL, LSR, ROR, DEC, INC, in opcode order.
+priv fn modify(mut s: Spc, kind: u64, v: u64) -> u64 {
+    let carry = bit(s.c, 0)
+    let r = match kind {
+        0 => { s.c = v & 0x80 != 0; v << 1 }
+        1 => { s.c = v & 0x80 != 0; v << 1 | carry }
+        2 => { s.c = v & 1 != 0; v >> 1 }
+        3 => { s.c = v & 1 != 0; v >> 1 | carry << 7 }
+        4 => v + 255,
+        _ => v + 1,
+    }
+    nz(mut s, r)
+}
+
+/// Follows the offset at PC when `take` holds, and returns the extra cycles.
+priv fn branch<M: Memory>(mut s: Spc, mut m: M, take: bool) -> u64 {
+    let off = fetch(mut s, mut m)
+    if !take { return 0 }
+    s.pc = (s.pc + (off ^ 0x80) + 0xFF80) & 0xFFFF
+    2
+}
+
+/// Address for the A-register columns 4 to 7 of the opcode table.
+priv fn operand<M: Memory>(mut s: Spc, mut m: M, op: u64) -> u64 {
+    match op & 0x1F {
+        0x04 => { let off = fetch(mut s, mut m); dp(s, off) }
+        0x05 => fetch16(mut s, mut m),
+        0x06 => dp(s, s.x),
+        0x07 => {
+            let off = fetch(mut s, mut m) + s.x
+            word(mut m, dp(s, off), dp(s, off + 1))
+        }
+        0x14 => { let off = fetch(mut s, mut m); dp(s, off + s.x) }
+        0x15 => (fetch16(mut s, mut m) + s.x) & 0xFFFF,
+        0x16 => (fetch16(mut s, mut m) + s.y) & 0xFFFF,
+        _ => {
+            let off = fetch(mut s, mut m)
+            (word(mut m, dp(s, off), dp(s, off + 1)) + s.y) & 0xFFFF
+        }
+    }
+}
+
+pub fn Spc.step<M: Memory>(mut s: Spc, mut m: M) -> u64 {
+    if s.stopped { return 2 }
+    let op = fetch(mut s, mut m)
+    let cycles = CYCLES[op].to_u64()
+    let column = op & 15
+    if column >= 4 && column <= 7 {
+        let at = operand(mut s, mut m, op)
+        match op >> 5 {
+            6 => put(mut m, at, s.a),
+            7 => s.a = nz(mut s, m.read(at).to_u64()),
+            kind => s.a = apply(mut s, kind, s.a, m.read(at).to_u64()),
+        }
+        return cycles
+    }
+    match column {
+        0 => cycles + column0(mut s, mut m, op),
+        1 => {
+            push16(mut s, mut m, s.pc)
+            let at = 0xFFDE - (op >> 4) * 2
+            s.pc = word(mut m, at, at + 1)
+            cycles
+        }
+        2 => {
+            let off = fetch(mut s, mut m)
+            let at = dp(s, off)
+            let mask = 1u64 << (op >> 5)
+            let v = m.read(at).to_u64()
+            put(mut m, at, if op & 0x10 == 0 { v | mask } else { v & ~mask })
+            cycles
+        }
+        3 => {
+            let off = fetch(mut s, mut m)
+            let set = m.read(dp(s, off)).to_u64() >> (op >> 5) & 1 != 0
+            cycles + branch(mut s, mut m, set == (op & 0x10 == 0))
+        }
+        8 | 9 => { immediate(mut s, mut m, op); cycles }
+        10 => { words(mut s, mut m, op); cycles }
+        11 | 12 => { shifts(mut s, mut m, op); cycles }
+        _ => cycles + rest(mut s, mut m, op),
+    }
+}
+
+/// Branches and flag instructions.
+priv fn column0<M: Memory>(mut s: Spc, mut m: M, op: u64) -> u64 {
+    match op {
+        0x10 => return branch(mut s, mut m, !s.n),
+        0x30 => return branch(mut s, mut m, s.n),
+        0x50 => return branch(mut s, mut m, !s.v),
+        0x70 => return branch(mut s, mut m, s.v),
+        0x90 => return branch(mut s, mut m, !s.c),
+        0xB0 => return branch(mut s, mut m, s.c),
+        0xD0 => return branch(mut s, mut m, !s.z),
+        0xF0 => return branch(mut s, mut m, s.z),
+        0x20 => s.p = false,
+        0x40 => s.p = true,
+        0x60 => s.c = false,
+        0x80 => s.c = true,
+        0xA0 => s.i = true,
+        0xC0 => s.i = false,
+        0xE0 => { s.v = false; s.h = false }
+        _ => {}
+    }
+    0
+}
+
+/// Columns 8 and 9: immediates, memory to memory, and X moves.
+priv fn immediate<M: Memory>(mut s: Spc, mut m: M, op: u64) {
+    match op {
+        0xC8 => { let v = fetch(mut s, mut m); compare(mut s, s.x, v) }
+        0xE8 => { let v = fetch(mut s, mut m); s.a = nz(mut s, v) }
+        0xD8 => { let off = fetch(mut s, mut m); put(mut m, dp(s, off), s.x) }
+        0xF8 => { let off = fetch(mut s, mut m); s.x = nz(mut s, m.read(dp(s, off)).to_u64()) }
+        0xC9 => { let at = fetch16(mut s, mut m); put(mut m, at, s.x) }
+        0xE9 => { let at = fetch16(mut s, mut m); s.x = nz(mut s, m.read(at).to_u64()) }
+        0xD9 => { let off = fetch(mut s, mut m); put(mut m, dp(s, off + s.y), s.x) }
+        0xF9 => { let off = fetch(mut s, mut m); s.x = nz(mut s, m.read(dp(s, off + s.y)).to_u64()) }
+        _ => {
+            let kind = op >> 5
+            if op & 0x1F == 0x08 {
+                let v = fetch(mut s, mut m)
+                s.a = apply(mut s, kind, s.a, v)
+                return
+            }
+            let from: u64 = 0
+            let at: u64 = 0
+            if op & 0x1F == 0x19 {
+                from = m.read(dp(s, s.y)).to_u64()
+                at = dp(s, s.x)
+            } else {
+                let first = fetch(mut s, mut m)
+                from = if op & 0x1F == 0x18 { first } else { m.read(dp(s, first)).to_u64() }
+                let off = fetch(mut s, mut m)
+                at = dp(s, off)
+            }
+            let r = apply(mut s, kind, m.read(at).to_u64(), from)
+            if kind != 3 { put(mut m, at, r) }
+        }
+    }
+}
+
+/// Column A: carry-bit logic and 16-bit instructions.
+priv fn words<M: Memory>(mut s: Spc, mut m: M, op: u64) {
+    if op == 0xFA {
+        let from = fetch(mut s, mut m)
+        let v = m.read(dp(s, from)).to_u64()
+        let to = fetch(mut s, mut m)
+        put(mut m, dp(s, to), v)
+        return
+    }
+    if op & 0x10 == 0 {
+        let w = fetch16(mut s, mut m)
+        let at = w & 0x1FFF
+        let sh = w >> 13
+        let v = m.read(at).to_u64()
+        let on = v >> sh & 1 != 0
+        match op >> 5 {
+            0 => s.c = s.c || on,
+            1 => s.c = s.c || !on,
+            2 => s.c = s.c && on,
+            3 => s.c = s.c && !on,
+            4 => s.c = s.c != on,
+            5 => s.c = on,
+            6 => put(mut m, at, v & ~(1u64 << sh) | bit(s.c, sh)),
+            _ => put(mut m, at, v ^ 1u64 << sh),
+        }
+        return
+    }
+    let off = fetch(mut s, mut m)
+    let lo = dp(s, off)
+    let hi = dp(s, off + 1)
+    if op == 0xDA {
+        put(mut m, lo, s.a)
+        put(mut m, hi, s.y)
+        return
+    }
+    let v = word(mut m, lo, hi)
+    let ya = s.y << 8 | s.a
+    match op {
+        0x1A | 0x3A => {
+            let r = (v + if op == 0x1A { 0xFFFF } else { 1 }) & 0xFFFF
+            put(mut m, lo, r)
+            put(mut m, hi, r >> 8)
+            s.n = r & 0x8000 != 0
+            s.z = r == 0
+        }
+        0x5A => {
+            let r = (ya + 0x10000 - v) & 0xFFFF
+            s.c = ya >= v
+            s.n = r & 0x8000 != 0
+            s.z = r == 0
+        }
+        0x7A | 0x9A => {
+            let flip: u64 = if op == 0x9A { 0xFF } else { 0 }
+            s.c = op == 0x9A
+            s.a = add(mut s, s.a, (v & 0xFF) ^ flip)
+            s.y = add(mut s, s.y, v >> 8 ^ flip)
+            s.z = s.a | s.y == 0
+        }
+        _ => {
+            s.a = v & 0xFF
+            s.y = v >> 8
+            s.n = v & 0x8000 != 0
+            s.z = v == 0
+        }
+    }
+}
+
+/// Columns B and C: shifts, increments, and Y moves.
+priv fn shifts<M: Memory>(mut s: Spc, mut m: M, op: u64) {
+    match op {
+        0xDC => { s.y = nz(mut s, s.y + 255); return }
+        0xFC => { s.y = nz(mut s, s.y + 1); return }
+        0x1C | 0x3C | 0x5C | 0x7C | 0x9C | 0xBC => { s.a = modify(mut s, op >> 5, s.a); return }
+        _ => {}
+    }
+    let at = if op & 0x1F == 0x0C {
+        fetch16(mut s, mut m)
+    } else {
+        let off = fetch(mut s, mut m)
+        dp(s, if op & 0x10 != 0 { off + s.x } else { off })
+    }
+    match op >> 5 {
+        6 => put(mut m, at, s.y),
+        7 => s.y = nz(mut s, m.read(at).to_u64()),
+        kind => {
+            let r = modify(mut s, kind, m.read(at).to_u64())
+            put(mut m, at, r)
+        }
+    }
+}
+
+/// Columns D, E and F.
+priv fn rest<M: Memory>(mut s: Spc, mut m: M, op: u64) -> u64 {
+    match op {
+        0x0D => push(mut s, mut m, s.status()),
+        0x2D => push(mut s, mut m, s.a),
+        0x4D => push(mut s, mut m, s.x),
+        0x6D => push(mut s, mut m, s.y),
+        0x8E => { let v = pull(mut s, mut m); s.set_status(v) }
+        0xAE => s.a = pull(mut s, mut m),
+        0xCE => s.x = pull(mut s, mut m),
+        0xEE => s.y = pull(mut s, mut m),
+
+        0x1D => s.x = nz(mut s, s.x + 255),
+        0x3D => s.x = nz(mut s, s.x + 1),
+        0x5D => s.x = nz(mut s, s.a),
+        0x7D => s.a = nz(mut s, s.x),
+        0x9D => s.x = nz(mut s, s.sp),
+        0xBD => s.sp = s.x,
+        0xDD => s.a = nz(mut s, s.y),
+        0xFD => s.y = nz(mut s, s.a),
+        0x8D => { let v = fetch(mut s, mut m); s.y = nz(mut s, v) }
+        0xCD => { let v = fetch(mut s, mut m); s.x = nz(mut s, v) }
+        0xAD => { let v = fetch(mut s, mut m); compare(mut s, s.y, v) }
+        0xED => s.c = !s.c,
+
+        0x0E | 0x4E => {
+            let at = fetch16(mut s, mut m)
+            let v = m.read(at).to_u64()
+            let _ = nz(mut s, s.a + 256 - v)
+            put(mut m, at, if op == 0x0E { v | s.a } else { v & ~s.a })
+        }
+        0x1E => { let at = fetch16(mut s, mut m); compare(mut s, s.x, m.read(at).to_u64()) }
+        0x3E => { let off = fetch(mut s, mut m); compare(mut s, s.x, m.read(dp(s, off)).to_u64()) }
+        0x5E => { let at = fetch16(mut s, mut m); compare(mut s, s.y, m.read(at).to_u64()) }
+        0x7E => { let off = fetch(mut s, mut m); compare(mut s, s.y, m.read(dp(s, off)).to_u64()) }
+        0x2E | 0xDE => {
+            let off = fetch(mut s, mut m)
+            let v = m.read(dp(s, if op == 0xDE { off + s.x } else { off })).to_u64()
+            return branch(mut s, mut m, v != s.a)
+        }
+        0x6E => {
+            let off = fetch(mut s, mut m)
+            let at = dp(s, off)
+            let v = (m.read(at).to_u64() + 255) & 0xFF
+            put(mut m, at, v)
+            return branch(mut s, mut m, v != 0)
+        }
+        0xFE => {
+            s.y = (s.y + 255) & 0xFF
+            return branch(mut s, mut m, s.y != 0)
+        }
+
+        0x0F => {
+            push16(mut s, mut m, s.pc)
+            push(mut s, mut m, s.status())
+            s.b = true
+            s.i = false
+            s.pc = word(mut m, 0xFFDE, 0xFFDF)
+        }
+        0x1F => {
+            let at = fetch16(mut s, mut m) + s.x
+            s.pc = word(mut m, at & 0xFFFF, (at + 1) & 0xFFFF)
+        }
+        0x2F => return branch(mut s, mut m, true),
+        0x3F => {
+            let to = fetch16(mut s, mut m)
+            push16(mut s, mut m, s.pc)
+            s.pc = to
+        }
+        0x4F => {
+            let to = fetch(mut s, mut m)
+            push16(mut s, mut m, s.pc)
+            s.pc = 0xFF00 | to
+        }
+        0x5F => s.pc = fetch16(mut s, mut m),
+        0x6F => s.pc = pull16(mut s, mut m),
+        0x7F => {
+            let v = pull(mut s, mut m)
+            s.set_status(v)
+            s.pc = pull16(mut s, mut m)
+        }
+
+        0x8F => {
+            let v = fetch(mut s, mut m)
+            let off = fetch(mut s, mut m)
+            put(mut m, dp(s, off), v)
+        }
+        0xAF => { put(mut m, dp(s, s.x), s.a); s.x = (s.x + 1) & 0xFF }
+        0xBF => { s.a = nz(mut s, m.read(dp(s, s.x)).to_u64()); s.x = (s.x + 1) & 0xFF }
+        0x9F => s.a = nz(mut s, s.a >> 4 | s.a << 4),
+        0xCF => {
+            let r = s.y * s.a
+            s.a = r & 0xFF
+            s.y = nz(mut s, r >> 8)
+        }
+        0x9E => divide(mut s),
+        0xDF => {
+            if s.c || s.a > 0x99 { s.a += 0x60; s.c = true }
+            if s.h || s.a & 15 > 9 { s.a += 6 }
+            s.a = nz(mut s, s.a)
+        }
+        0xBE => {
+            if !s.c || s.a > 0x99 { s.a = (s.a + 0xA0) & 0xFF; s.c = false }
+            if !s.h || s.a & 15 > 9 { s.a += 0xFA }
+            s.a = nz(mut s, s.a)
+        }
+        _ => s.stopped = true,
+    }
+    0
+}
+
+/// YA / X. Past a quotient of 511 the chip's shift-and-subtract circuit gives these values.
+priv fn divide(mut s: Spc) {
+    let ya = s.y << 8 | s.a
+    s.v = s.y >= s.x
+    s.h = s.y & 15 >= s.x & 15
+    if s.y < s.x * 2 {
+        s.a = ya / s.x
+        s.y = ya % s.x
+    } else {
+        let over = ya - s.x * 512
+        let by = 256 - s.x
+        s.a = (255 + 0x10000 - over / by) & 0xFF
+        s.y = (s.x + over % by) & 0xFF
+    }
+    s.a = nz(mut s, s.a)
+}

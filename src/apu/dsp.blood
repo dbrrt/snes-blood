@@ -1,0 +1,339 @@
+/// S-DSP: eight sampled voices, noise and echo. One call makes one stereo sample at 32 kHz.
+/// The whole sample is worked out at once, so register writes take effect on sample boundaries.
+namespace snes.dsp
+
+// Global registers.
+priv const MVOLL: u64 = 0x0C
+priv const MVOLR: u64 = 0x1C
+priv const EVOLL: u64 = 0x2C
+priv const EVOLR: u64 = 0x3C
+priv const KON: u64 = 0x4C
+priv const KOF: u64 = 0x5C
+priv const FLG: u64 = 0x6C
+priv const ENDX: u64 = 0x7C
+priv const EFB: u64 = 0x0D
+priv const PMON: u64 = 0x2D
+priv const NON: u64 = 0x3D
+priv const EON: u64 = 0x4D
+priv const DIR: u64 = 0x5D
+priv const ESA: u64 = 0x6D
+priv const EDL: u64 = 0x7D
+
+@derive(Copy, Eq)
+priv enum Phase { Attack, Decay, Sustain, Release }
+
+@derive(Copy)
+priv struct Voice {
+    /// The last twelve decoded samples, in a ring. `at` is the oldest.
+    ring: [i64; 12] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    at: u64 = 0,
+    /// Position after the oldest sample, 4096 per sample.
+    pos: u64 = 0,
+    block: u64 = 0,
+    offset: u64 = 1,
+    /// Samples left until a voice that was keyed on starts.
+    delay: u64 = 0,
+    phase: Phase = Phase.Release,
+    env: i64 = 0,
+    /// Envelope before clamping, which the bent-line gain mode looks at.
+    raw_env: i64 = 0,
+}
+
+pub struct Dsp {
+    pub regs: Vec<u8>,
+    /// Left and right of the last sample.
+    pub left: i64 = 0,
+    pub right: i64 = 0,
+
+    priv voices: Vec<Voice>,
+    priv gauss: Vec<i64>,
+    priv counter: u64 = 0,
+    priv odd: bool = false,
+    priv key_on: u64 = 0,
+    priv noise: i64 = 0x4000,
+    priv echo_at: u64 = 0,
+    priv echo_len: u64 = 0,
+    /// The last eight echo samples of each side, in a ring.
+    priv history: [[i64; 8]; 2] = [[0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0]],
+    priv history_at: u64 = 0,
+}
+
+pub fn Dsp.new() -> Dsp {
+    let d = Dsp {
+        regs: Vec.filled<u8>(128, 0),
+        voices: Vec.filled<Voice>(8, Voice {}),
+        gauss: gauss_table(),
+    }
+    d.regs[FLG] = 0xE0
+    d
+}
+
+/// The 512-entry interpolation table. The chip's ROM follows this window exactly.
+priv fn gauss_table() -> Vec<i64> {
+    let pi = 3.141592653589793
+    let raw = Vec.filled<f64>(512, 0.0)
+    for n in 0..512u64 {
+        let k = n.to_f64() + 0.5
+        let s = std.f64.sin(pi * k * 1.280 / 1024.0)
+        let t = (std.f64.cos(pi * k * 2.0 / 1023.0) - 1.0) * 0.50
+        let u = (std.f64.cos(pi * k * 4.0 / 1023.0) - 1.0) * 0.08
+        raw[511 - n] = s * (t + u + 1.0) / k
+    }
+    let out = Vec.filled<i64>(512, 0)
+    for n in 0..128u64 {
+        let four = [n, n + 256, 511 - n, 255 - n]
+        let sum = 0.0
+        for i in four { sum += raw[i] }
+        for i in four { out[i] = std.f64.floor(raw[i] * 2048.0 / sum + 0.5).to_i64() }
+    }
+    out
+}
+
+pub fn Dsp.read(d: Dsp, reg: u64) -> u8 { d.regs[reg & 0x7F] }
+
+pub fn Dsp.write(mut d: Dsp, reg: u64, v: u8) {
+    if reg >= 0x80 { return }
+    d.regs[reg] = v
+    if reg == KON { d.key_on = v.to_u64() }
+    if reg == ENDX { d.regs[ENDX] = 0 }
+}
+
+priv fn clamp16(v: i64) -> i64 {
+    if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v }
+}
+
+/// The low 16 bits as a signed number.
+priv fn wrap16(v: i64) -> i64 { ((v & 0xFFFF) ^ 0x8000) - 0x8000 }
+
+priv fn signed8(v: u8) -> i64 { (v.to_i64() ^ 0x80) - 0x80 }
+
+priv fn reg(d: Dsp, r: u64) -> u64 { d.regs[r].to_u64() }
+
+priv fn level(d: Dsp, r: u64) -> i64 { signed8(d.regs[r]) }
+
+priv fn byte(ram: Vec<u8>, at: u64) -> u64 { ram[at & 0xFFFF].to_u64() }
+
+priv fn word(ram: Vec<u8>, at: u64) -> u64 { byte(ram, at) | byte(ram, at + 1) << 8 }
+
+/// Samples between two steps at each of the 32 envelope and noise rates.
+priv const PERIOD: [u64; 32] = [
+    0, 2048, 1536, 1280, 1024, 768, 640, 512, 384, 320, 256, 192, 160, 128, 96, 80,
+    64, 48, 40, 32, 24, 20, 16, 12, 10, 8, 6, 5, 4, 3, 2, 1,
+]
+
+/// Whether the shared counter makes a step at `rate` in this sample.
+priv fn fires(counter: u64, rate: u64) -> bool {
+    if rate == 0 { return false }
+    let shift: u64 = if rate >= 30 { 0 } else { match rate % 3 { 0 => 536, 1 => 0, _ => 1040 } }
+    (counter + shift) % PERIOD[rate] == 0
+}
+
+/// Decodes the next four samples of the block into the ring.
+priv fn decode(mut v: Voice, ram: Vec<u8>, header: u64) {
+    let bits = byte(ram, v.block + v.offset) << 8 | byte(ram, v.block + v.offset + 1)
+    let shift = header >> 4
+    let old = v.ring[(v.at + 11) % 12]
+    let older = v.ring[(v.at + 10) % 12] >> 1
+    for i in 0..4u64 {
+        let nibble = ((bits >> (12 - i * 4) & 15).to_i64() ^ 8) - 8
+        let s = if shift <= 12 {
+            nibble * (1i64 << shift.to_i64()) >> 1
+        } else if nibble < 0 {
+            -2048
+        } else {
+            0
+        }
+        match header >> 2 & 3 {
+            0 => {}
+            1 => s += (old >> 1) + (-old >> 5),
+            2 => s += old + (old * -3 >> 6) - older + (older >> 4),
+            _ => s += old + (old * -13 >> 7) - older + (older * 3 >> 4),
+        }
+        s = wrap16(clamp16(s) * 2)
+        v.ring[v.at] = s
+        v.at = (v.at + 1) % 12
+        older = old >> 1
+        old = s
+    }
+}
+
+priv fn interpolate(v: Voice, gauss: Vec<i64>) -> i64 {
+    let i = v.pos >> 4 & 0xFF
+    let at = v.at + (v.pos >> 12)
+    let sum = (gauss[255 - i] * v.ring[at % 12] >> 11)
+        + (gauss[511 - i] * v.ring[(at + 1) % 12] >> 11)
+        + (gauss[256 + i] * v.ring[(at + 2) % 12] >> 11)
+    clamp16(wrap16(sum) + (gauss[i] * v.ring[(at + 3) % 12] >> 11)) & -2
+}
+
+/// Moves the envelope one sample on.
+priv fn envelope(mut v: Voice, counter: u64, adsr: u64, sustain: u64, gain: u64) {
+    if v.phase == Phase.Release {
+        v.env = if v.env > 8 { v.env - 8 } else { 0 }
+        return
+    }
+    let env = v.env
+    let rate: u64 = 31
+    let setting = sustain
+    if adsr & 0x80 != 0 {
+        if v.phase == Phase.Attack {
+            rate = (adsr & 15) * 2 + 1
+            env += if rate < 31 { 0x20 } else { 0x400 }
+        } else {
+            env -= 1
+            env -= env >> 8
+            rate = if v.phase == Phase.Decay { (adsr >> 3 & 14) + 16 } else { sustain & 31 }
+        }
+    } else {
+        setting = gain
+        if gain < 0x80 {
+            env = gain.to_i64() * 16
+        } else {
+            rate = gain & 31
+            match gain >> 5 {
+                4 => env -= 0x20,
+                5 => { env -= 1; env -= env >> 8 }
+                6 => env += 0x20,
+                _ => env += if v.raw_env >= 0x600 { 8 } else { 0x20 },
+            }
+        }
+    }
+    if v.phase == Phase.Decay && env >> 8 == (setting >> 5).to_i64() { v.phase = Phase.Sustain }
+    v.raw_env = env
+    if env < 0 || env > 0x7FF {
+        env = if env < 0 { 0 } else { 0x7FF }
+        if v.phase == Phase.Attack { v.phase = Phase.Decay }
+    }
+    if fires(counter, rate) { v.env = env }
+}
+
+/// Runs one voice for one sample and returns its output before the volume.
+priv fn voice(mut d: Dsp, ram: Vec<u8>, n: u64, previous: i64, started: u64, released: u64) -> i64 {
+    let base = n * 16
+    let mask = 1u64 << n
+    let v = d.voices[n]
+    let entry = reg(d, DIR) << 8
+    entry += reg(d, base + 4) * 4
+    let header = byte(ram, v.block)
+    let pitch = (reg(d, base + 2) | reg(d, base + 3) << 8) & 0x3FFF
+    if n > 0 && reg(d, PMON) & mask != 0 {
+        let p = pitch.to_i64()
+        pitch = (p + ((previous >> 5) * p >> 10)).to_u64()
+    }
+
+    if v.delay > 0 {
+        if v.delay == 5 {
+            v.block = word(ram, entry)
+            v.offset = 1
+            v.at = 0
+            header = 0
+            d.regs[ENDX] = d.regs[ENDX] & ~mask.to_u8()
+        }
+        v.env = 0
+        v.raw_env = 0
+        v.delay -= 1
+        // The first three of the five samples fill the ring.
+        v.pos = if v.delay & 3 != 0 { 0x4000 } else { 0 }
+        pitch = 0
+    }
+
+    let sound = if reg(d, NON) & mask != 0 { wrap16(d.noise * 2) } else { interpolate(v, d.gauss) }
+    let out = (sound * v.env >> 11) & -2
+    d.regs[base + 8] = (v.env >> 4).to_u8()
+    d.regs[base + 9] = (out >> 8).to_u8()
+
+    if reg(d, FLG) & 0x80 != 0 || header & 3 == 1 {
+        v.phase = Phase.Release
+        v.env = 0
+    }
+    if released & mask != 0 { v.phase = Phase.Release }
+    if started & mask != 0 {
+        v.delay = 5
+        v.phase = Phase.Attack
+    }
+    if v.delay == 0 {
+        envelope(mut v, d.counter, reg(d, base + 5), reg(d, base + 6), reg(d, base + 7))
+    }
+
+    if v.pos >= 0x4000 {
+        decode(mut v, ram, header)
+        v.offset += 2
+        if v.offset >= 9 {
+            v.offset = 1
+            v.block = (v.block + 9) & 0xFFFF
+            if header & 1 != 0 {
+                v.block = word(ram, entry + 2)
+                d.regs[ENDX] = d.regs[ENDX] | mask.to_u8()
+            }
+        }
+    }
+    v.pos = (v.pos & 0x3FFF) + pitch
+    if v.pos > 0x7FFF { v.pos = 0x7FFF }
+    d.voices[n] = v
+    out
+}
+
+/// Reads one side of the echo buffer and filters it.
+priv fn echo_in(mut d: Dsp, ram: Vec<u8>, side: u64, at: u64) -> i64 {
+    d.history[side][d.history_at] = wrap16(word(ram, at).to_i64()) >> 1
+    let sum: i64 = 0
+    for i in 0..8u64 {
+        let part = d.history[side][(d.history_at + 1 + i) & 7] * level(d, i * 16 + 15) >> 6
+        sum = if i < 7 { wrap16(sum + part) } else { clamp16(sum + wrap16(part)) }
+    }
+    sum & -2
+}
+
+/// Makes the next sample in `left` and `right`. Echo goes through `ram`.
+pub fn Dsp.sample(mut d: Dsp, mut ram: Vec<u8>) {
+    d.counter = if d.counter == 0 { 0x77FF } else { d.counter - 1 }
+    let flags = reg(d, FLG)
+    if fires(d.counter, flags & 31) {
+        let feedback = (d.noise << 13 ^ d.noise << 14) & 0x4000
+        d.noise = feedback ^ d.noise >> 1
+    }
+    // Key on and off are looked at in every other sample.
+    let started: u64 = 0
+    let released: u64 = 0
+    d.odd = !d.odd
+    if d.odd {
+        started = d.key_on
+        released = reg(d, KOF)
+        d.key_on = 0
+    }
+
+    let main: [i64; 2] = [0, 0]
+    let wet: [i64; 2] = [0, 0]
+    let out: i64 = 0
+    for n in 0..8u64 {
+        out = voice(mut d, ram, n, out, started, released)
+        let echoes = reg(d, EON) >> n & 1 != 0
+        for side in 0..2u64 {
+            let part = out * level(d, n * 16 + side) >> 7
+            main[side] = clamp16(main[side] + part)
+            if echoes { wet[side] = clamp16(wet[side] + part) }
+        }
+    }
+
+    let base = (reg(d, ESA) << 8) + d.echo_at
+    let mixed: [i64; 2] = [0, 0]
+    for side in 0..2u64 {
+        let at = base + side * 2
+        let heard = echo_in(mut d, ram, side, at)
+        mixed[side] = clamp16(wrap16(main[side] * level(d, MVOLL + side * 16) >> 7)
+            + wrap16(heard * level(d, EVOLL + side * 16) >> 7))
+        if flags & 0x20 == 0 {
+            let back = clamp16(wet[side] + wrap16(heard * level(d, EFB) >> 7)) & -2
+            ram[at & 0xFFFF] = back.to_u8()
+            ram[(at + 1) & 0xFFFF] = (back >> 8).to_u8()
+        }
+    }
+    d.history_at = (d.history_at + 1) & 7
+    if d.echo_at == 0 { d.echo_len = (reg(d, EDL) & 15) * 0x800 }
+    d.echo_at += 4
+    if d.echo_at >= d.echo_len { d.echo_at = 0 }
+
+    let muted = flags & 0x40 != 0
+    d.left = if muted { 0 } else { mixed[0] }
+    d.right = if muted { 0 } else { mixed[1] }
+}

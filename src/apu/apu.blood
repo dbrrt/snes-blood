@@ -1,0 +1,141 @@
+/// The sound module: SPC700, 64 KiB of memory, three timers, four ports and the S-DSP.
+namespace snes.apu
+
+/// SPC700 clocks per second, and per output sample.
+pub const CLOCK: i64 = 1_024_000
+priv const SAMPLE: u64 = 32
+
+/// Boot program at $FFC0: takes a program from the main CPU through the ports.
+priv const IPL: [u8; 64] = [
+    0xCD, 0xEF, 0xBD, 0xE8, 0x00, 0xC6, 0x1D, 0xD0, 0xFC, 0x8F, 0xAA, 0xF4, 0x8F, 0xBB, 0xF5, 0x78,
+    0xCC, 0xF4, 0xD0, 0xFB, 0x2F, 0x19, 0xEB, 0xF4, 0xD0, 0xFC, 0x7E, 0xF4, 0xD0, 0x0B, 0xE4, 0xF5,
+    0xCB, 0xF4, 0xD7, 0x00, 0xFC, 0xD0, 0xF3, 0xAB, 0x01, 0x10, 0xEF, 0x7E, 0xF4, 0x10, 0xEB, 0xBA,
+    0xF6, 0xDA, 0x00, 0xBA, 0xF4, 0xC4, 0xF4, 0xDD, 0x5D, 0xD0, 0xDB, 0x1F, 0x00, 0x00, 0xC0, 0xFF,
+]
+
+@derive(Copy)
+priv struct Timer {
+    on: bool = false,
+    target: u64 = 0,
+    /// SPC700 clocks since the last tick.
+    clocks: u64 = 0,
+    ticks: u64 = 0,
+    out: u64 = 0,
+}
+
+/// Everything the SPC700 sees on its bus.
+priv struct Side {
+    ram: Vec<u8>,
+    dsp: snes.dsp.Dsp,
+    dsp_at: u64 = 0,
+    ipl: bool = true,
+    timers: [Timer; 3] = [Timer {}, Timer {}, Timer {}],
+    /// Ports written by the main CPU, and by the SPC700.
+    from_cpu: [u8; 4] = [0, 0, 0, 0],
+    to_cpu: [u8; 4] = [0, 0, 0, 0],
+}
+
+pub struct Apu {
+    /// Finished samples, left and right in turn. The host takes them out.
+    pub samples: Vec<i16>,
+    priv spc: snes.spc.Spc,
+    priv side: Side,
+    /// Time owed to the SPC700, in units of 1 / (CLOCK * master rate) seconds.
+    priv owed: i64 = 0,
+    priv sample_clocks: u64 = 0,
+}
+
+impl snes.spc.Memory for Side {
+    fn read(mut b: Side, at: u64) -> u8 {
+        if at >= 0xFFC0 && b.ipl { return IPL[at - 0xFFC0] }
+        if at < 0xF0 || at > 0xFF { return b.ram[at] }
+        match at {
+            0xF2 => b.dsp_at.to_u8(),
+            0xF3 => b.dsp.read(b.dsp_at),
+            0xF4 | 0xF5 | 0xF6 | 0xF7 => b.from_cpu[at - 0xF4],
+            0xF8 | 0xF9 => b.ram[at],
+            0xFD | 0xFE | 0xFF => {
+                let n = b.timers[at - 0xFD].out
+                b.timers[at - 0xFD].out = 0
+                n.to_u8()
+            }
+            _ => 0,
+        }
+    }
+
+    fn write(mut b: Side, at: u64, v: u8) {
+        b.ram[at] = v
+        if at < 0xF0 || at > 0xFF { return }
+        match at {
+            0xF1 => {
+                for i in 0..3u64 {
+                    let on = v.to_u64() >> i & 1 != 0
+                    if on && !b.timers[i].on {
+                        b.timers[i].ticks = 0
+                        b.timers[i].out = 0
+                    }
+                    b.timers[i].on = on
+                }
+                if v & 0x10 != 0 { b.from_cpu[0] = 0; b.from_cpu[1] = 0 }
+                if v & 0x20 != 0 { b.from_cpu[2] = 0; b.from_cpu[3] = 0 }
+                b.ipl = v & 0x80 != 0
+            }
+            0xF2 => b.dsp_at = v.to_u64(),
+            0xF3 => b.dsp.write(b.dsp_at, v),
+            0xF4 | 0xF5 | 0xF6 | 0xF7 => b.to_cpu[at - 0xF4] = v,
+            0xFA | 0xFB | 0xFC => b.timers[at - 0xFA].target = v.to_u64(),
+            _ => {}
+        }
+    }
+}
+
+/// Timers 0 and 1 tick at 8 kHz, timer 2 at 64 kHz.
+priv fn Side.tick(mut b: Side, cycles: u64) {
+    for i in 0..3u64 {
+        let period: u64 = if i == 2 { 16 } else { 128 }
+        b.timers[i].clocks += cycles
+        while b.timers[i].clocks >= period {
+            b.timers[i].clocks -= period
+            if b.timers[i].on {
+                b.timers[i].ticks = (b.timers[i].ticks + 1) & 0xFF
+                // A target of 0 stands for 256.
+                if b.timers[i].ticks == b.timers[i].target {
+                    b.timers[i].ticks = 0
+                    b.timers[i].out = (b.timers[i].out + 1) & 15
+                }
+            }
+        }
+    }
+}
+
+pub fn Apu.new() -> Apu {
+    let spc = snes.spc.Spc {}
+    spc.pc = 0xFFC0
+    Apu {
+        samples: Vec.new<i16>(),
+        spc,
+        side: Side { ram: Vec.filled<u8>(0x10000, 0), dsp: snes.dsp.Dsp.new() },
+    }
+}
+
+/// What the main CPU reads at `$2140 + port`.
+pub fn Apu.read(a: Apu, port: u64) -> u8 { a.side.to_cpu[port & 3] }
+
+pub fn Apu.write(mut a: Apu, port: u64, v: u8) { a.side.from_cpu[port & 3] = v }
+
+/// Runs for `clocks` of a master clock with `rate` clocks per second.
+pub fn Apu.run(mut a: Apu, clocks: u64, rate: i64) {
+    a.owed += clocks.to_i64() * CLOCK
+    while a.owed > 0 {
+        let cycles = a.spc.step(mut a.side)
+        a.owed -= cycles.to_i64() * rate
+        a.side.tick(cycles)
+        a.sample_clocks += cycles
+        while a.sample_clocks >= SAMPLE {
+            a.sample_clocks -= SAMPLE
+            a.side.dsp.sample(mut a.side.ram)
+            a.samples.push(a.side.dsp.left.to_i16())
+            a.samples.push(a.side.dsp.right.to_i16())
+        }
+    }
+}
