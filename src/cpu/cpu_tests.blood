@@ -1,0 +1,132 @@
+namespace snes.cpu
+
+/// 16 MiB of plain memory that counts cycles.
+priv struct Flat { mem: Vec<u8>, cycles: u64 }
+
+impl Bus for Flat {
+    fn read(mut b: Flat, at: u32) -> u8 {
+        b.cycles += 1
+        b.mem[at.to_u64()]
+    }
+    fn write(mut b: Flat, at: u32, v: u8) {
+        b.cycles += 1
+        b.mem[at.to_u64()] = v
+    }
+    fn idle(mut b: Flat) { b.cycles += 1 }
+}
+
+priv fn flat(code: [u8]) -> Flat {
+    let mem = Vec.filled<u8>(0x1000000, 0)
+    for i in 0..code.len() { mem[0x8000 + i] = code[i] }
+    mem[0xFFFD] = 0x80
+    Flat { mem, cycles: 0 }
+}
+
+priv fn run(mut b: Flat, steps: u64) -> Cpu {
+    let c = Cpu {}
+    c.reset(mut b)
+    b.cycles = 0
+    for _ in 0..steps { c.step(mut b) }
+    c
+}
+
+test "enters native mode with wide registers" {
+    // CLC XCE REP #$30 LDA #$1234 LDX #$5678
+    let b = flat([0x18, 0xFB, 0xC2, 0x30, 0xA9, 0x34, 0x12, 0xA2, 0x78, 0x56])
+    let c = run(mut b, 5)
+    assert !c.e && c.c
+    assert c.a == 0x1234 && c.x == 0x5678
+    assert b.cycles == 2 + 2 + 3 + 3 + 3
+}
+
+test "8-bit loads keep the high byte of A" {
+    // CLC XCE REP #$20 LDA #$1234 SEP #$20 LDA #$80
+    let b = flat([0x18, 0xFB, 0xC2, 0x20, 0xA9, 0x34, 0x12, 0xE2, 0x20, 0xA9, 0x80])
+    let c = run(mut b, 6)
+    assert c.a == 0x1280
+    assert c.n && !c.z
+}
+
+test "adds and subtracts in decimal" {
+    // SED CLC LDA #$58 ADC #$46
+    let b = flat([0xF8, 0x18, 0xA9, 0x58, 0x69, 0x46])
+    let c = run(mut b, 4)
+    assert c.a == 0x04 && c.c
+    // SED SEC LDA #$12 SBC #$21
+    let b2 = flat([0xF8, 0x38, 0xA9, 0x12, 0xE9, 0x21])
+    let c2 = run(mut b2, 4)
+    assert c2.a == 0x91 && !c2.c
+}
+
+test "sets overflow and carry" {
+    // CLC LDA #$7F ADC #$01
+    let b = flat([0x18, 0xA9, 0x7F, 0x69, 0x01])
+    let c = run(mut b, 3)
+    assert c.a == 0x80 && c.v && c.n && !c.c
+    // LDA #$10 CMP #$20
+    let b2 = flat([0xA9, 0x10, 0xC9, 0x20])
+    let c2 = run(mut b2, 2)
+    assert !c2.c && c2.n && !c2.z
+}
+
+test "calls and returns across banks" {
+    // JSL $018100, at $018100: LDA #$42 RTL
+    let b = flat([0x22, 0x00, 0x81, 0x01])
+    b.mem[0x18100] = 0xA9
+    b.mem[0x18101] = 0x42
+    b.mem[0x18102] = 0x6B
+    let c = run(mut b, 3)
+    assert c.pc == 0x8004 && c.pb == 0
+    assert c.a == 0x42 && c.s == 0x1FF
+}
+
+test "moves a block" {
+    // CLC XCE REP #$30 LDA #$0002 LDX #$9000 LDY #$2000 MVN $7E,$00
+    let b = flat([0x18, 0xFB, 0xC2, 0x30, 0xA9, 2, 0, 0xA2, 0, 0x90, 0xA0, 0, 0x20, 0x54, 0x7E, 0])
+    b.mem[0x9000] = 7
+    b.mem[0x9001] = 8
+    b.mem[0x9002] = 9
+    let c = run(mut b, 9)
+    assert b.mem[0x7E2000] == 7 && b.mem[0x7E2002] == 9
+    assert c.a == 0xFFFF && c.x == 0x9003 && c.y == 0x2003
+    assert c.db == 0x7E && c.pc == 0x8010
+}
+
+test "indexed reads cross into the next bank" {
+    // CLC XCE REP #$10 LDX #$0010 LDA $FFF8,X
+    let b = flat([0x18, 0xFB, 0xC2, 0x10, 0xA2, 0x10, 0, 0xBD, 0xF8, 0xFF])
+    b.mem[0x10008] = 0x5A
+    assert run(mut b, 5).a == 0x5A
+}
+
+test "takes an NMI and returns" {
+    // CLC XCE NOP, NMI handler at $9000: RTI
+    let b = flat([0x18, 0xFB, 0xEA])
+    b.mem[0xFFEB] = 0x90
+    b.mem[0x9000] = 0x40
+    let c = run(mut b, 2)
+    c.nmi = true
+    c.step(mut b)
+    assert c.pc == 0x9000 && c.i && !c.nmi
+    c.step(mut b)
+    assert c.pc == 0x8002 && c.s == 0x1FF
+}
+
+test "waits for an interrupt even when it is masked" {
+    // SEI WAI INX
+    let b = flat([0x78, 0xCB, 0xE8])
+    let c = run(mut b, 4)
+    assert c.waiting && c.x == 0
+    c.irq = true
+    c.step(mut b)
+    assert !c.waiting && c.x == 1
+}
+
+test "every opcode runs and has a length" {
+    for op in 0..256u64 {
+        let b = flat([op.to_u8(), 0x10, 0x90, 0x00])
+        let c = run(mut b, 1)
+        assert c.pc <= 0xFFFF && c.s <= 0xFFFF
+        assert b.cycles >= 2
+    }
+}
