@@ -1,0 +1,41 @@
+/// Plays a game in a window: `play ROM`.
+namespace snes.cli.play
+
+/// Nanoseconds of one picture, for pacing without sound.
+priv fn picture_time(pal: bool) -> u64 { if pal { 19_997_000 } else { 16_639_000 } }
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, ui.WindowHost, snes.host.OpenAl } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.write_out("usage: play ROM\n")?
+            return 2
+        }
+        let .Some(game) = snes.cli.load(args[0])? else { return 1 }
+        if !game.load_save()? { return 1 }
+        let .Some(screen) = snes.host.Screen.open(game.title, 0) else {
+            std.sys.Stdio.write_out("could not open a window\n")?
+            return 1
+        }
+        let speaker = snes.host.Speaker.open()
+        let next = std.sys.Clock.now()
+        while !screen.closed {
+            // The sound output sets the pace. Without one the clock does.
+            let ran: u64 = 0
+            while ran < snes.host.BLOCKS && if speaker.works { speaker.has_room() } else { std.sys.Clock.now() >= next } {
+                game.machine.sys.pads[0] = screen.pad
+                game.machine.run_frame()
+                speaker.push(game.machine.sys.apu.samples)
+                game.machine.sys.apu.samples.clear()
+                next = std.num.max<u64>(next + picture_time(game.machine.sys.ppu.pal), std.sys.Clock.now() - 100_000_000)
+                ran += 1
+                if game.machine.sys.frames % 60 == 0 { game.store_save()? }
+            }
+            if ran > 0 { screen.show(game.machine.sys.ppu) }
+            screen.poll(if ran > 0 { 0 } else { 1 })
+        }
+        game.store_save()?
+        screen.close()
+        0
+    }
+}

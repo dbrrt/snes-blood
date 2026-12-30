@@ -1,0 +1,19 @@
+namespace snes.host
+
+test "keys stand for buttons" {
+    assert button(ui.engine.HOST_KEY_UP) == snes.machine.UP
+    assert button('x') == snes.machine.A && button('X') == snes.machine.A
+    assert button('5') == 0
+}
+
+test "the picture keeps its shape in any window" {
+    let wide = fit(1000.0, 224.0, 224)
+    assert wide.h == 224.0 && wide.x > 0.0 && wide.y == 0.0
+    let tall = fit(256.0, 1000.0, 224)
+    assert tall.w == 256.0 && (tall.h - 196.0).abs() < 0.01 && (tall.y - 402.0).abs() < 0.01
+}
+
+test "save files sit next to the game" {
+    assert snes.cli.save_path("/a.b/game.sfc") == "/a.b/game.srm"
+    assert snes.cli.save_path("/a.b/game") == "/a.b/game.srm"
+}

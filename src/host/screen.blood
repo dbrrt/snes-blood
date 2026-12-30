@@ -1,0 +1,106 @@
+/// The game window: shows the console's picture and turns keys into controller buttons.
+namespace snes.host
+
+priv const SLOT: u64 = 1
+priv const PAINT: u64 = 2
+priv const ACTIVE: u64 = 1
+
+pub struct Screen {
+    /// Buttons held on the first controller.
+    pub pad: u64 = 0,
+    pub closed: bool = false,
+    priv host: u64,
+    /// Window size in points.
+    priv w: f32,
+    priv h: f32,
+    priv pixels: Vec<u8>,
+    priv events: Vec<ui.engine.HostEvent>,
+}
+
+/// Opens a window, or gives none when the system cannot. `kind` holds `ui.WINDOW_*` flags.
+pub fn Screen.open(title: str, kind: u64) -> Option<Screen> needs { ui.WindowHost } {
+    let host = ui.WindowHost.open(878, 672, std.bytes.of_str(title), kind)
+    if host == 0 { return .None }
+    .Some(Screen {
+        host,
+        w: 878.0,
+        h: 672.0,
+        pixels: Vec.filled<u8>(snes.ppu.WIDTH * 478 * 4, 0xFF),
+        events: Vec.filled<ui.engine.HostEvent>(32, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }),
+    })
+}
+
+/// Handles waiting events, or waits up to `wait_ms` for one.
+pub fn Screen.poll(mut s: Screen, wait_ms: u64) needs { ui.WindowHost } {
+    let n = ui.WindowHost.poll(s.host, wait_ms, mut s.events)
+    for i in 0..n {
+        let ev = s.events[i]
+        match ev.kind {
+            ui.engine.EV_KEY => s.pad = s.pad | button(ev.a),
+            ui.engine.EV_TEXT => s.pad = s.pad | button(ev.b),
+            ui.engine.EV_KEY_UP => s.pad = s.pad & ~button(ev.a),
+            ui.engine.EV_BLUR => s.pad = 0,
+            ui.engine.EV_QUIT => s.closed = true,
+            ui.engine.EV_RESIZE => {
+                s.w = ev.a.to_f32() / 16.0
+                s.h = ev.b.to_f32() / 16.0
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The button a key stands for. Keys are host key codes or the character typed.
+pub fn button(key: i32) -> u64 {
+    match key {
+        ui.engine.HOST_KEY_UP => snes.machine.UP,
+        ui.engine.HOST_KEY_DOWN => snes.machine.DOWN,
+        ui.engine.HOST_KEY_LEFT => snes.machine.LEFT,
+        ui.engine.HOST_KEY_RIGHT => snes.machine.RIGHT,
+        ui.engine.HOST_KEY_ENTER => snes.machine.START,
+        ui.engine.HOST_KEY_BACKSPACE => snes.machine.SELECT,
+        'x' | 'X' => snes.machine.A,
+        'z' | 'Z' => snes.machine.B,
+        's' | 'S' => snes.machine.X,
+        'a' | 'A' => snes.machine.Y,
+        'q' | 'Q' => snes.machine.L,
+        'w' | 'W' => snes.machine.R,
+        _ => 0,
+    }
+}
+
+/// Where a picture of `lines` lines goes in a window. A pixel of the console is 8/7 as wide as it is high.
+pub fn fit(w: f32, h: f32, lines: u64) -> ui.Rect {
+    let shape = 256.0 * 8.0 / 7.0 / lines.to_f32()
+    let pw = if w < h * shape { w } else { h * shape }
+    let ph = pw / shape
+    ui.Rect { x: (w - pw) / 2.0, y: (h - ph) / 2.0, w: pw, h: ph }
+}
+
+/// Shows the console's last picture.
+pub fn Screen.show(mut s: Screen, p: snes.ppu.Ppu) needs { ui.WindowHost } {
+    let lines = p.lines()
+    let rows = lines * 2
+    let size = snes.ppu.WIDTH * rows
+    for i in 0..size {
+        let c = p.frame[i]
+        s.pixels[i * 4] = c.to_u8()
+        s.pixels[i * 4 + 1] = (c >> 8).to_u8()
+        s.pixels[i * 4 + 2] = (c >> 16).to_u8()
+    }
+    let order = ui.pixel_order_raw(.Bgra8)
+    let _ = ui.WindowHost.upload_external(s.host, SLOT, s.pixels[0..size * 4], snes.ppu.WIDTH, rows, snes.ppu.WIDTH * 4, order)
+    let .Some(slot) = ui.ExternalSlot.new(SLOT.to_u32()) else { return }
+    let whole = ui.Rect { x: 0.0, y: 0.0, w: s.w, h: s.h }
+    let image = ui.engine.image_inst(fit(s.w, s.h, lines), whole, ui.ImageId.external(slot), 0, 1.0)
+    let _ = ui.WindowHost.present_frame(s.host, [], [], [], [], [], [], [image], [], PAINT | ACTIVE, 0)
+}
+
+/// Writes what the window shows to a PNG file.
+pub fn Screen.save_png(s: Screen, path: str) -> bool needs { ui.WindowHost } {
+    ui.WindowHost.screenshot(s.host, std.bytes.of_str(path)) != 0
+}
+
+pub fn Screen.close(s: Screen) needs { ui.WindowHost } {
+    let _ = ui.WindowHost.close(s.host)
+}

@@ -1,0 +1,76 @@
+/// Live sound: a short queue of sample blocks on the system's OpenAL output.
+namespace snes.host
+
+priv const AL_SOURCE_STATE: i32 = 0x1010
+priv const AL_PLAYING: i32 = 0x1012
+priv const AL_STOPPED: i32 = 0x1014
+priv const AL_BUFFERS_PROCESSED: i32 = 0x1016
+priv const AL_FORMAT_STEREO16: i32 = 0x1103
+priv const RATE: i32 = 32000
+/// Blocks in the queue. One block is one picture, so this is also the delay in pictures.
+pub const BLOCKS: u64 = 4
+
+/// Devices and contexts are C pointers, 0 when there is none.
+pub extern service OpenAl {
+    fn open_device(name: u64) -> u64 = "alcOpenDevice"
+    fn create_context(device: u64, attributes: u64) -> u64 = "alcCreateContext"
+    fn make_current(context: u64) -> u8 = "alcMakeContextCurrent"
+    fn gen_sources(n: i32, mut source: u32) = "alGenSources"
+    fn gen_buffers(n: i32, mut buffer: u32) = "alGenBuffers"
+    fn buffer_data(buffer: u32, format: i32, @ptr data: [i16], bytes: i32, rate: i32) = "alBufferData"
+    fn queue(source: u32, n: i32, mut buffer: u32) = "alSourceQueueBuffers"
+    fn unqueue(source: u32, n: i32, mut buffer: u32) = "alSourceUnqueueBuffers"
+    fn get(source: u32, what: i32, mut value: i32) = "alGetSourcei"
+    fn play(source: u32) = "alSourcePlay"
+    fn rewind(source: u32) = "alSourceRewind"
+}
+
+pub struct Speaker {
+    /// False when the system has no sound output. The queue then never fills.
+    pub works: bool = false,
+    priv source: u32 = 0,
+    priv free: Vec<u32>,
+}
+
+pub fn Speaker.open() -> Speaker needs { OpenAl } {
+    let s = Speaker { free: Vec.new<u32>() }
+    let device = OpenAl.open_device(0)
+    if device == 0 { return s }
+    let context = OpenAl.create_context(device, 0)
+    if context == 0 || OpenAl.make_current(context) == 0 { return s }
+    OpenAl.gen_sources(1, mut s.source)
+    for _ in 0..BLOCKS {
+        let b: u32 = 0
+        OpenAl.gen_buffers(1, mut b)
+        s.free.push(b)
+    }
+    s.works = true
+    s
+}
+
+/// Whether the queue can take another block. Collects the blocks that have been played.
+pub fn Speaker.has_room(mut s: Speaker) -> bool needs { OpenAl } {
+    let done: i32 = 0
+    OpenAl.get(s.source, AL_BUFFERS_PROCESSED, mut done)
+    for _ in 0..done {
+        let b: u32 = 0
+        OpenAl.unqueue(s.source, 1, mut b)
+        s.free.push(b)
+    }
+    // Blocks queued on a stopped source count as played. Rewinding makes them wait again.
+    let state: i32 = 0
+    OpenAl.get(s.source, AL_SOURCE_STATE, mut state)
+    if state == AL_STOPPED { OpenAl.rewind(s.source) }
+    s.free.len() > 0
+}
+
+/// Queues interleaved stereo samples. Playing starts, or starts again, once the queue is full.
+pub fn Speaker.push(mut s: Speaker, samples: [i16]) needs { OpenAl } {
+    if s.free.len() == 0 { return }
+    let b = s.free.pop() ?? 0
+    OpenAl.buffer_data(b, AL_FORMAT_STEREO16, samples, (samples.len() * 2).to_i32(), RATE)
+    OpenAl.queue(s.source, 1, mut b)
+    let state: i32 = 0
+    OpenAl.get(s.source, AL_SOURCE_STATE, mut state)
+    if state != AL_PLAYING && s.free.len() == 0 { OpenAl.play(s.source) }
+}
