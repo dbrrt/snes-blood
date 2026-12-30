@@ -1,0 +1,702 @@
+/// Picture processor: registers, video memory and the scanline renderer.
+/// Values are `u64` so they can index memory directly; each register masks what it stores.
+namespace snes.ppu
+
+/// Size of the picture. A normal pixel covers two columns and two rows; the high-resolution
+/// modes use the columns one by one, interlace the rows.
+pub const WIDTH: u64 = 512
+pub const HEIGHT: u64 = 478
+
+/// Layer numbers used in the line buffers. Sprites with palettes 0-3 never take part in colour math.
+priv const OBJ: u64 = 4
+priv const BACKDROP: u64 = 5
+priv const OBJ_PLAIN: u64 = 6
+
+pub struct Ppu {
+    /// Finished picture, one `0x00RRGGBB` per pixel.
+    pub frame: Vec<u32>,
+    pub vram: Vec<u16>,
+    pub cgram: Vec<u16>,
+    pub oam: Vec<u8>,
+    // Beam position, kept up to date by the machine for the counter registers.
+    pub h: u64 = 0,
+    pub v: u64 = 0,
+    pub field: bool = false,
+    pub pal: bool = false,
+
+    priv inidisp: u64 = 0x80,
+    priv obsel: u64 = 0,
+    priv oam_reload: u64 = 0,
+    priv oam_at: u64 = 0,
+    priv oam_rotate: bool = false,
+    priv oam_latch: u8 = 0,
+    priv bgmode: u64 = 0,
+    priv mosaic: u64 = 0,
+    priv bgsc: [u64; 4] = [0, 0, 0, 0],
+    priv bgnba: [u64; 4] = [0, 0, 0, 0],
+    priv hofs: [u64; 4] = [0, 0, 0, 0],
+    priv vofs: [u64; 4] = [0, 0, 0, 0],
+    priv ofs_latch: u64 = 0,
+    priv ofs_latch_h: u64 = 0,
+    priv m7_latch: u64 = 0,
+    priv m7sel: u64 = 0,
+    /// Matrix A B C D, centre X Y, scroll H V.
+    priv m7: [i64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    priv vmain: u64 = 0,
+    priv vmadd: u64 = 0,
+    priv vram_latch: u16 = 0,
+    priv cg_at: u64 = 0,
+    priv cg_high: bool = false,
+    priv cg_latch: u16 = 0,
+    priv wsel: [u64; 3] = [0, 0, 0],
+    priv wh: [u64; 4] = [0, 0, 0, 0],
+    priv wlog: u64 = 0,
+    priv tm: u64 = 0,
+    priv ts: u64 = 0,
+    priv tmw: u64 = 0,
+    priv tsw: u64 = 0,
+    priv cgwsel: u64 = 0,
+    priv cgadsub: u64 = 0,
+    priv fixed: u64 = 0,
+    priv setini: u64 = 0,
+    priv latched_h: u64 = 0,
+    priv latched_v: u64 = 0,
+    priv latched: bool = false,
+    priv h_high: bool = false,
+    priv v_high: bool = false,
+    priv over: u8 = 0,
+
+    // One line of the main [0] and sub [256] screens.
+    priv color: Vec<u64>,
+    priv rank: Vec<u64>,
+    priv layer: Vec<u64>,
+    /// Window result per layer (BG1-4, OBJ, colour), 256 each.
+    priv window: Vec<bool>,
+    priv obj_color: Vec<u64>,
+    priv obj_rank: Vec<u64>,
+}
+
+pub fn Ppu.new() -> Ppu {
+    Ppu {
+        frame: Vec.filled<u32>(WIDTH * HEIGHT, 0),
+        vram: Vec.filled<u16>(0x8000, 0),
+        cgram: Vec.filled<u16>(256, 0),
+        oam: Vec.filled<u8>(544, 0),
+        color: Vec.filled<u64>(512, 0),
+        rank: Vec.filled<u64>(512, 0),
+        layer: Vec.filled<u64>(512, BACKDROP),
+        window: Vec.filled<bool>(6 * 256, false),
+        obj_color: Vec.filled<u64>(256, 0),
+        obj_rank: Vec.filled<u64>(256, 0),
+    }
+}
+
+/// Visible lines: 224, or 239 when the game asks for overscan.
+pub fn Ppu.lines(p: Ppu) -> u64 { if p.setini & 4 != 0 { 239 } else { 224 } }
+
+pub fn Ppu.blanked(p: Ppu) -> bool { p.inidisp & 0x80 != 0 }
+
+/// The sprite address goes back to its start when the vertical blank begins.
+pub fn Ppu.start_vblank(mut p: Ppu) {
+    if !p.blanked() { p.oam_at = p.oam_reload << 1 }
+}
+
+pub fn Ppu.start_frame(mut p: Ppu) { p.over = 0 }
+
+/// Latches the beam position, as a read of $2137 or the light-gun pin does.
+pub fn Ppu.latch(mut p: Ppu) {
+    p.latched_h = p.h >> 2
+    p.latched_v = p.v
+    p.latched = true
+}
+
+// Registers
+
+priv fn vram_index(p: Ppu) -> u64 {
+    let a = p.vmadd
+    let r = match p.vmain >> 2 & 3 {
+        0 => a,
+        1 => a & 0xFF00 | (a & 0x1F) << 3 | a >> 5 & 7,
+        2 => a & 0xFE00 | (a & 0x3F) << 3 | a >> 6 & 7,
+        _ => a & 0xFC00 | (a & 0x7F) << 3 | a >> 7 & 7,
+    }
+    r & 0x7FFF
+}
+
+priv fn vram_step(mut p: Ppu) {
+    let by: u64 = match p.vmain & 3 { 0 => 1, 1 => 32, _ => 128 }
+    p.vmadd = (p.vmadd + by) & 0xFFFF
+}
+
+priv fn signed(v: u64, bits: u64) -> i64 {
+    let sh = 64 - bits
+    (v << sh).to_i64() >> sh.to_i64()
+}
+
+priv fn write_oam(mut p: Ppu, v: u8) {
+    let at = p.oam_at
+    if at & 1 == 0 { p.oam_latch = v }
+    if at >= 512 {
+        p.oam[512 + (at & 31)] = v
+    } else if at & 1 == 1 {
+        p.oam[at - 1] = p.oam_latch
+        p.oam[at] = v
+    }
+    p.oam_at = (at + 1) & 1023
+}
+
+/// Writes register `$2100 + reg`.
+pub fn Ppu.write(mut p: Ppu, reg: u64, value: u8) {
+    let v = value.to_u64()
+    match reg {
+        0x00 => p.inidisp = v,
+        0x01 => p.obsel = v,
+        0x02 => { p.oam_reload = p.oam_reload & 0x100 | v; p.oam_at = p.oam_reload << 1 }
+        0x03 => {
+            p.oam_reload = p.oam_reload & 0xFF | (v & 1) << 8
+            p.oam_rotate = v & 0x80 != 0
+            p.oam_at = p.oam_reload << 1
+        }
+        0x04 => write_oam(mut p, value),
+        0x05 => p.bgmode = v,
+        0x06 => p.mosaic = v,
+        0x07 | 0x08 | 0x09 | 0x0A => p.bgsc[reg - 7] = v,
+        0x0B => { p.bgnba[0] = v & 7; p.bgnba[1] = v >> 4 & 7 }
+        0x0C => { p.bgnba[2] = v & 7; p.bgnba[3] = v >> 4 & 7 }
+        0x0D | 0x0F | 0x11 | 0x13 => {
+            if reg == 0x0D { p.m7[6] = signed((v << 8 | p.m7_latch) & 0x1FFF, 13); p.m7_latch = v }
+            p.hofs[(reg - 0x0D) / 2] = (v << 8 | p.ofs_latch & 0xF8 | p.ofs_latch_h & 7) & 0x3FF
+            p.ofs_latch = v
+            p.ofs_latch_h = v
+        }
+        0x0E | 0x10 | 0x12 | 0x14 => {
+            if reg == 0x0E { p.m7[7] = signed((v << 8 | p.m7_latch) & 0x1FFF, 13); p.m7_latch = v }
+            p.vofs[(reg - 0x0E) / 2] = (v << 8 | p.ofs_latch) & 0x3FF
+            p.ofs_latch = v
+        }
+        0x15 => p.vmain = v,
+        0x16 => { p.vmadd = p.vmadd & 0xFF00 | v; p.vram_latch = p.vram[vram_index(p)] }
+        0x17 => { p.vmadd = p.vmadd & 0xFF | v << 8; p.vram_latch = p.vram[vram_index(p)] }
+        0x18 => {
+            let at = vram_index(p)
+            p.vram[at] = p.vram[at] & 0xFF00 | value.to_u16()
+            if p.vmain & 0x80 == 0 { vram_step(mut p) }
+        }
+        0x19 => {
+            let at = vram_index(p)
+            p.vram[at] = p.vram[at] & 0xFF | value.to_u16() << 8
+            if p.vmain & 0x80 != 0 { vram_step(mut p) }
+        }
+        0x1A => p.m7sel = v,
+        0x1B | 0x1C | 0x1D | 0x1E => {
+            p.m7[reg - 0x1B] = signed(v << 8 | p.m7_latch, 16)
+            p.m7_latch = v
+        }
+        0x1F | 0x20 => {
+            p.m7[reg - 0x1B] = signed((v << 8 | p.m7_latch) & 0x1FFF, 13)
+            p.m7_latch = v
+        }
+        0x21 => { p.cg_at = v; p.cg_high = false }
+        0x22 => {
+            if p.cg_high {
+                p.cgram[p.cg_at] = (value.to_u16() << 8 | p.cg_latch) & 0x7FFF
+                p.cg_at = (p.cg_at + 1) & 0xFF
+            } else {
+                p.cg_latch = value.to_u16()
+            }
+            p.cg_high = !p.cg_high
+        }
+        0x23 | 0x24 | 0x25 => p.wsel[reg - 0x23] = v,
+        0x26 | 0x27 | 0x28 | 0x29 => p.wh[reg - 0x26] = v,
+        0x2A => p.wlog = p.wlog & 0xF00 | v,
+        0x2B => p.wlog = p.wlog & 0xFF | (v & 15) << 8,
+        0x2C => p.tm = v & 31,
+        0x2D => p.ts = v & 31,
+        0x2E => p.tmw = v & 31,
+        0x2F => p.tsw = v & 31,
+        0x30 => p.cgwsel = v,
+        0x31 => p.cgadsub = v,
+        0x32 => {
+            let c = v & 31
+            if v & 0x20 != 0 { p.fixed = p.fixed & ~31 | c }
+            if v & 0x40 != 0 { p.fixed = p.fixed & ~(31 << 5) | c << 5 }
+            if v & 0x80 != 0 { p.fixed = p.fixed & ~(31 << 10) | c << 10 }
+        }
+        0x33 => p.setini = v,
+        _ => {}
+    }
+}
+
+/// Reads register `$2100 + reg`. `bus` is the last value on the data bus.
+pub fn Ppu.read(mut p: Ppu, reg: u64, bus: u8) -> u8 {
+    match reg {
+        0x34 | 0x35 | 0x36 => {
+            let product = p.m7[0] * (p.m7[1] >> 8)
+            (product >> ((reg - 0x34) * 8).to_i64()).to_u8()
+        }
+        0x37 => { p.latch(); bus }
+        0x38 => {
+            let at = p.oam_at
+            p.oam_at = (at + 1) & 1023
+            p.oam[if at >= 512 { 512 + (at & 31) } else { at }]
+        }
+        0x39 => {
+            let v = p.vram_latch.to_u8()
+            if p.vmain & 0x80 == 0 { p.vram_latch = p.vram[vram_index(p)]; vram_step(mut p) }
+            v
+        }
+        0x3A => {
+            let v = (p.vram_latch >> 8).to_u8()
+            if p.vmain & 0x80 != 0 { p.vram_latch = p.vram[vram_index(p)]; vram_step(mut p) }
+            v
+        }
+        0x3B => {
+            let c = p.cgram[p.cg_at]
+            let high = p.cg_high
+            p.cg_high = !high
+            if high {
+                p.cg_at = (p.cg_at + 1) & 0xFF
+                return (c >> 8).to_u8()
+            }
+            c.to_u8()
+        }
+        0x3C => {
+            let high = p.h_high
+            p.h_high = !high
+            if high { (p.latched_h >> 8 & 1).to_u8() } else { p.latched_h.to_u8() }
+        }
+        0x3D => {
+            let high = p.v_high
+            p.v_high = !high
+            if high { (p.latched_v >> 8 & 1).to_u8() } else { p.latched_v.to_u8() }
+        }
+        0x3E => p.over | 1,
+        0x3F => {
+            let field: u8 = if p.field { 0x80 } else { 0 }
+            let seen: u8 = if p.latched { 0x40 } else { 0 }
+            let video: u8 = if p.pal { 0x10 } else { 0 }
+            p.latched = false
+            p.h_high = false
+            p.v_high = false
+            field | seen | video | 3
+        }
+        _ => bus,
+    }
+}
+
+// Rendering
+
+priv fn Ppu.hires(p: Ppu) -> bool { p.bgmode & 7 == 5 || p.bgmode & 7 == 6 }
+
+/// Whether the sub screen fills the left half of every pixel.
+priv fn Ppu.split(p: Ppu) -> bool { p.setini & 8 != 0 || p.hires() }
+
+/// Draws picture line `line`, counted from 1 as the beam does.
+pub fn Ppu.render_line(mut p: Ppu, line: u64) {
+    let row = (line - 1) * 2 * WIDTH
+    if p.blanked() {
+        for x in 0..WIDTH * 2 { p.frame[row + x] = 0 }
+        return
+    }
+    let back = p.cgram[0].to_u64()
+    let behind = if p.split() { back } else { p.fixed }
+    for x in 0..256u64 {
+        p.color[x] = back
+        p.rank[x] = 0
+        p.layer[x] = BACKDROP
+        p.color[256 + x] = behind
+        p.rank[256 + x] = 0
+        p.layer[256 + x] = BACKDROP
+    }
+    build_windows(mut p)
+    // Ranks grow towards the viewer; each table reads high priority, then low priority.
+    match p.bgmode & 7 {
+        0 => {
+            draw_bg(mut p, line, 0, 2, 11, 8)
+            draw_bg(mut p, line, 1, 2, 10, 7)
+            draw_bg(mut p, line, 2, 2, 5, 2)
+            draw_bg(mut p, line, 3, 2, 4, 1)
+            draw_sprites(mut p, line, [3, 6, 9, 12])
+        }
+        1 => {
+            draw_bg(mut p, line, 0, 4, 11, 8)
+            draw_bg(mut p, line, 1, 4, 10, 7)
+            draw_bg(mut p, line, 2, 2, if p.bgmode & 8 != 0 { 13 } else { 5 }, 2)
+            draw_sprites(mut p, line, [3, 6, 9, 12])
+        }
+        7 => {
+            draw_mode7(mut p, line)
+            draw_sprites(mut p, line, [2, 4, 6, 7])
+        }
+        m => {
+            draw_bg(mut p, line, 0, match m { 3 | 4 => 8, _ => 4 }, 7, 3)
+            if m != 6 { draw_bg(mut p, line, 1, match m { 4 | 5 => 2, _ => 4 }, 5, 1) }
+            draw_sprites(mut p, line, [2, 4, 6, 8])
+        }
+    }
+    compose(mut p, row)
+}
+
+priv fn inside(p: Ppu, window: u64, x: u64) -> bool {
+    x >= p.wh[window * 2] && x <= p.wh[window * 2 + 1]
+}
+
+/// Combines the two windows for each layer.
+priv fn build_windows(mut p: Ppu) {
+    for l in 0..6u64 {
+        let sel = p.wsel[l / 2] >> (l & 1) * 4 & 15
+        let how = p.wlog >> l * 2 & 3
+        for x in 0..256u64 {
+            let one = inside(p, 0, x) != (sel & 1 != 0)
+            let two = inside(p, 1, x) != (sel & 4 != 0)
+            p.window[l * 256 + x] = match sel & 10 {
+                0 => false,
+                2 => one,
+                8 => two,
+                _ => match how {
+                    0 => one || two,
+                    1 => one && two,
+                    2 => one != two,
+                    _ => one == two,
+                },
+            }
+        }
+    }
+}
+
+/// Offers a pixel to both screens.
+@inline
+priv fn plot(mut p: Ppu, x: u64, color: u64, rank: u64, source: u64, layer: u64) {
+    plot_on(mut p, 0, x, color, rank, source, layer)
+    plot_on(mut p, 1, x, color, rank, source, layer)
+}
+
+/// Offers a pixel to the main screen (0) or the sub screen (1). The higher rank stays.
+@inline
+priv fn plot_on(mut p: Ppu, screen: u64, x: u64, color: u64, rank: u64, source: u64, layer: u64) {
+    let enabled = if screen == 0 { p.tm } else { p.ts }
+    let masked = if screen == 0 { p.tmw } else { p.tsw }
+    let at = screen * 256 + x
+    if enabled >> layer & 1 == 0 || rank <= p.rank[at] { return }
+    if masked >> layer & 1 != 0 && p.window[layer * 256 + x] { return }
+    p.color[at] = color
+    p.rank[at] = rank
+    p.layer[at] = source
+}
+
+/// Reads the tilemap entry of BG `bg` at tile column `tx`, row `ty`.
+priv fn map_entry(p: Ppu, bg: u64, tx: u64, ty: u64) -> u64 {
+    let sc = p.bgsc[bg]
+    let at = (sc & 0xFC) << 8 | (ty & 31) << 5 | tx & 31
+    if tx & 32 != 0 && sc & 1 != 0 { at += 0x400 }
+    if ty & 32 != 0 && sc & 2 != 0 { at += if sc & 1 != 0 { 0x800 } else { 0x400 } }
+    p.vram[at & 0x7FFF].to_u64()
+}
+
+/// Turns an 8-bit pixel and its palette bits into a colour without the palette memory.
+priv fn direct_color(c: u64, pal: u64) -> u64 {
+    (c & 7) << 2 | (pal & 1) << 1
+        | (c >> 3 & 7) << 7 | (pal >> 1 & 1) << 6
+        | (c >> 6 & 3) << 13 | (pal >> 2 & 1) << 12
+}
+
+priv fn draw_bg(mut p: Ppu, line: u64, bg: u64, bpp: u64, high: u64, low: u64) {
+    if (p.tm | p.ts) >> bg & 1 == 0 { return }
+    let mode = p.bgmode & 7
+    let hires = p.hires()
+    let big = p.bgmode >> (4 + bg) & 1 != 0
+    let wide: u64 = if big || hires { 4 } else { 3 }
+    let tall: u64 = if big { 4 } else { 3 }
+    let shifted = mode == 2 || mode == 4 || mode == 6
+    // Even a mosaic of size 1 joins the two halves of a hi-res pixel and the two fields.
+    let coarse = p.mosaic >> bg & 1 != 0
+    let block = if coarse { (p.mosaic >> 4) + 1 } else { 1 }
+    let y = if block > 1 { (line - 1) / block * block + 1 } else { line }
+    if hires && p.setini & 1 != 0 { y = y * 2 + if p.field { 1 } else { 0 } }
+    let words = bpp * 4
+    let base = p.bgnba[bg] << 12
+    let direct = bpp == 8 && p.cgwsel & 1 != 0
+    let seen: u64 = std.u64.MAX
+    let entry: u64 = 0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let top: u64 = 0
+    let topmost: u64 = 0
+    let columns: u64 = if hires { 512 } else { 256 }
+    for column in 0..columns {
+        let x = if hires { column >> 1 } else { column }
+        let snap = if block > 1 { column / block * block } else { column }
+        let sx = if hires { snap >> 1 } else { snap }
+        let hofs = p.hofs[bg]
+        let vofs = p.vofs[bg]
+        if shifted {
+            let across = (sx + (hofs & 7)) / 8
+            if across > 0 {
+                let tx = (p.hofs[2] >> 3) + across - 1
+                let first = map_entry(p, 2, tx, p.vofs[2] >> 3)
+                let valid: u64 = 0x2000 << bg
+                if mode == 4 {
+                    if first & valid != 0 {
+                        if first & 0x8000 != 0 { vofs = first & 0x3FF } else { hofs = first & 0x3F8 | hofs & 7 }
+                    }
+                } else {
+                    let second = map_entry(p, 2, tx, (p.vofs[2] >> 3) + 1)
+                    if first & valid != 0 { hofs = first & 0x3F8 | hofs & 7 }
+                    if second & valid != 0 { vofs = second & 0x3FF }
+                }
+            }
+        }
+        let px = if hires { (sx + hofs) * 2 + (snap & 1) } else { sx + hofs }
+        let py = y + vofs
+        let key = px >> 3 << 16 | py
+        if key != seen {
+            seen = key
+            entry = map_entry(p, bg, px >> wide, py >> tall)
+            let fy = py & 7
+            let tile = entry & 0x3FF
+            if wide == 4 && (px >> 3 & 1 != 0) != (entry & 0x4000 != 0) { tile += 1 }
+            if tall == 4 && (py >> 3 & 1 != 0) != (entry & 0x8000 != 0) { tile += 16 }
+            if entry & 0x8000 != 0 { fy = 7 - fy }
+            let at = base + (tile & 0x3FF) * words + fy
+            lo = p.vram[at & 0x7FFF].to_u64()
+            if bpp >= 4 { hi = p.vram[(at + 8) & 0x7FFF].to_u64() }
+            if bpp == 8 {
+                top = p.vram[(at + 16) & 0x7FFF].to_u64()
+                topmost = p.vram[(at + 24) & 0x7FFF].to_u64()
+            }
+        }
+        let b = if entry & 0x4000 != 0 { px & 7 } else { 7 - (px & 7) }
+        let c = lo >> b & 1 | (lo >> b + 8 & 1) << 1
+        if bpp >= 4 { c |= (hi >> b & 1) << 2 | (hi >> b + 8 & 1) << 3 }
+        if bpp == 8 {
+            c |= (top >> b & 1) << 4 | (top >> b + 8 & 1) << 5
+                | (topmost >> b & 1) << 6 | (topmost >> b + 8 & 1) << 7
+        }
+        if c == 0 { continue }
+        let pal = entry >> 10 & 7
+        let color = if direct {
+            direct_color(c, pal)
+        } else {
+            let index = match bpp {
+                2 => pal * 4 + c + if mode == 0 { bg * 32 } else { 0 },
+                4 => pal * 16 + c,
+                _ => c,
+            }
+            p.cgram[index].to_u64()
+        }
+        let rank = if entry & 0x2000 != 0 { high } else { low }
+        if hires {
+            // Even columns belong to the sub screen, odd ones to the main screen.
+            plot_on(mut p, 1 - (column & 1), x, color, rank, bg, bg)
+        } else {
+            plot(mut p, x, color, rank, bg, bg)
+        }
+    }
+}
+
+/// Keeps a mode 7 distance in the 11 bits the hardware multiplies with.
+priv fn clip(v: i64) -> i64 { if v & 0x2000 != 0 { v | ~1023 } else { v & 1023 } }
+
+priv fn draw_mode7(mut p: Ppu, line: u64) {
+    let extra = p.setini & 0x40 != 0
+    let block = if p.mosaic & 1 != 0 { (p.mosaic >> 4) + 1 } else { 1 }
+    let row = (line - 1) / block * block + 1
+    let y = if p.m7sel & 2 != 0 { 255 - row.to_i64() } else { row.to_i64() }
+    let a = p.m7[0]
+    let b = p.m7[1]
+    let c = p.m7[2]
+    let d = p.m7[3]
+    let cx = p.m7[4]
+    let cy = p.m7[5]
+    let dx = clip(p.m7[6] - cx)
+    let dy = clip(p.m7[7] - cy)
+    let left = (a * dx & ~63) + (b * dy & ~63) + (b * y & ~63) + (cx << 8)
+    let upper = (c * dx & ~63) + (d * dy & ~63) + (d * y & ~63) + (cy << 8)
+    let outside_mode = p.m7sel >> 6
+    for x in 0..256u64 {
+        let sx = (x / block * block).to_i64()
+        if p.m7sel & 1 != 0 { sx = 255 - sx }
+        let px = (left + a * sx) >> 8
+        let py = (upper + c * sx) >> 8
+        let outside = px < 0 || px > 1023 || py < 0 || py > 1023
+        if outside && outside_mode == 2 { continue }
+        let ux = (px & 1023).to_u64()
+        let uy = (py & 1023).to_u64()
+        let tile = if outside && outside_mode == 3 { 0 } else { p.vram[(uy >> 3) * 128 + (ux >> 3)].to_u64() & 0xFF }
+        let v = p.vram[tile * 64 + (uy & 7) * 8 + (ux & 7)].to_u64() >> 8
+        if v != 0 {
+            let color = if p.cgwsel & 1 != 0 { direct_color(v, 0) } else { p.cgram[v].to_u64() }
+            plot(mut p, x, color, 3, 0, 0)
+        }
+        if extra && v & 0x7F != 0 {
+            plot(mut p, x, p.cgram[v & 0x7F].to_u64(), if v & 0x80 != 0 { 5 } else { 1 }, 1, 1)
+        }
+    }
+}
+
+/// Width and height of a sprite for the size setting in `$2101`.
+priv fn sprite_size(setting: u64, large: bool) -> (u64, u64) {
+    match (setting, large) {
+        (0, false) | (1, false) | (2, false) => (8, 8),
+        (0, true) | (3, false) | (4, false) => (16, 16),
+        (1, true) | (3, true) | (5, false) | (7, true) => (32, 32),
+        (2, true) | (4, true) | (5, true) => (64, 64),
+        (6, true) => (32, 64),
+        _ => (16, 32),
+    }
+}
+
+/// Finds the line's sprites, 32 at most, and draws their tiles, 34 at most.
+priv fn draw_sprites(mut p: Ppu, line: u64, ranks: [u64; 4]) {
+    if (p.tm | p.ts) & 16 == 0 { return }
+    let y = line - 1
+    let first = if p.oam_rotate { p.oam_reload >> 1 & 127 } else { 0 }
+    // With interlaced sprites each field shows every other row.
+    let lines: u64 = if p.setini & 2 != 0 { 2 } else { 1 }
+    let found: [u64; 32] = [0; 32]
+    let count: u64 = 0
+    for i in 0..128u64 {
+        let n = (first + i) & 127
+        let extra = p.oam[512 + n / 4].to_u64() >> (n & 3) * 2
+        let (w, h) = sprite_size(p.obsel >> 5, extra & 2 != 0)
+        let sx = p.oam[n * 4].to_u64() | (extra & 1) << 8
+        let inside_y = (y + 256 - p.oam[n * 4 + 1].to_u64()) & 255
+        if inside_y * lines >= h || sx > 256 && sx + w <= 512 { continue }
+        if count == 32 {
+            p.over |= 0x40
+            break
+        }
+        found[count] = n
+        count += 1
+    }
+    for x in 0..256u64 { p.obj_color[x] = 0 }
+    let tiles: u64 = 0
+    // Later sprites are fetched first, so earlier ones end up on top and the limit drops the first.
+    let left = count
+    while left > 0 {
+        left -= 1
+        let n = found[left]
+        let extra = p.oam[512 + n / 4].to_u64() >> (n & 3) * 2
+        let (w, h) = sprite_size(p.obsel >> 5, extra & 2 != 0)
+        let sx = p.oam[n * 4].to_u64() | (extra & 1) << 8
+        let fy = ((y + 256 - p.oam[n * 4 + 1].to_u64()) & 255) * lines
+        if lines == 2 && p.field { fy += 1 }
+        let name = p.oam[n * 4 + 2].to_u64()
+        let attr = p.oam[n * 4 + 3].to_u64()
+        if attr & 0x80 != 0 { fy = h - 1 - fy }
+        let base = (p.obsel & 7) << 13
+        if attr & 1 != 0 { base += ((p.obsel >> 3 & 3) + 1) << 12 }
+        for t in 0..w / 8 {
+            let at_x = (sx + t * 8) & 511
+            if at_x >= 256 && at_x < 505 { continue }
+            if tiles == 34 {
+                p.over |= 0x80
+                return finish_sprites(mut p, ranks)
+            }
+            tiles += 1
+            let column = if attr & 0x40 != 0 { w / 8 - 1 - t } else { t }
+            let tile = (name + (fy >> 3) * 16) & 0xF0 | (name + column) & 15
+            let at = base + tile * 16 + (fy & 7)
+            let lo = p.vram[at & 0x7FFF].to_u64()
+            let hi = p.vram[(at + 8) & 0x7FFF].to_u64()
+            for i in 0..8u64 {
+                let x = (at_x + i) & 511
+                if x >= 256 { continue }
+                let b = if attr & 0x40 != 0 { i } else { 7 - i }
+                let c = lo >> b & 1 | (lo >> b + 8 & 1) << 1 | (hi >> b & 1) << 2 | (hi >> b + 8 & 1) << 3
+                if c == 0 { continue }
+                p.obj_color[x] = 128 + (attr >> 1 & 7) * 16 + c
+                p.obj_rank[x] = attr >> 4 & 3
+            }
+        }
+    }
+    finish_sprites(mut p, ranks)
+}
+
+priv fn finish_sprites(mut p: Ppu, ranks: [u64; 4]) {
+    for x in 0..256u64 {
+        let index = p.obj_color[x]
+        if index == 0 { continue }
+        let source = if index >= 192 { OBJ } else { OBJ_PLAIN }
+        plot(mut p, x, p.cgram[index].to_u64(), ranks[p.obj_rank[x]], source, OBJ)
+    }
+}
+
+/// Whether one of the four "never, outside, inside, always" settings holds.
+priv fn applies(setting: u64, inside_window: bool) -> bool {
+    match setting & 3 {
+        0 => false,
+        1 => !inside_window,
+        2 => inside_window,
+        _ => true,
+    }
+}
+
+priv fn blend(a: u64, b: u64, subtract: bool, half: bool) -> u64 {
+    let out: u64 = 0
+    for i in 0..3u64 {
+        let sh = i * 5
+        let x = a >> sh & 31
+        let y = b >> sh & 31
+        let r = if subtract { if x > y { x - y } else { 0 } } else { x + y }
+        if half { r = r / 2 }
+        out |= std.num.min(r, 31) << sh
+    }
+    out
+}
+
+/// Whether the main screen pixel at `x` takes part in colour math.
+priv fn mixes(p: Ppu, x: u64) -> bool {
+    let source = p.layer[x]
+    source != OBJ_PLAIN && p.cgadsub >> source & 1 != 0 && !applies(p.cgwsel >> 4, p.window[5 * 256 + x])
+}
+
+/// Colour of the main screen at `x`, after colour math with the sub screen or the fixed colour.
+priv fn mix(p: Ppu, x: u64) -> u64 {
+    let black = applies(p.cgwsel >> 6, p.window[5 * 256 + x])
+    let c = if black { 0 } else { p.color[x] }
+    if !mixes(p, x) { return c }
+    let use_sub = p.cgwsel & 2 != 0
+    let empty = use_sub && p.layer[256 + x] == BACKDROP
+    let with = if use_sub && !(empty && p.split()) { p.color[256 + x] } else { p.fixed }
+    blend(c, with, p.cgadsub & 0x80 != 0, p.cgadsub & 0x40 != 0 && !black && !empty)
+}
+
+/// Colour of the sub screen at `x` when it is shown itself. The beam has just drawn the main
+/// screen pixel to the left, and that is the one it mixes with.
+priv fn mix_sub(p: Ppu, x: u64) -> u64 {
+    let c = if applies(p.cgwsel >> 6, p.window[5 * 256 + x]) { 0 } else { p.color[256 + x] }
+    if x == 0 || !mixes(p, x - 1) { return c }
+    let black = applies(p.cgwsel >> 6, p.window[5 * 256 + x - 1])
+    let use_sub = p.cgwsel & 2 != 0
+    let empty = use_sub && p.layer[256 + x - 1] == BACKDROP
+    let with = if !use_sub { p.fixed } else if black { 0 } else { p.color[x - 1] }
+    blend(c, with, p.cgadsub & 0x80 != 0, p.cgadsub & 0x40 != 0 && !black && !empty)
+}
+
+/// Applies colour math and brightness, and writes the finished line.
+priv fn compose(mut p: Ppu, row: u64) {
+    let light = p.inidisp & 15
+    let split = p.split()
+    let interlaced = p.setini & 1 != 0
+    let at = if interlaced && p.field { row + WIDTH } else { row }
+    for x in 0..256u64 {
+        let right = rgb(mix(p, x), light)
+        let left = if split { rgb(mix_sub(p, x), light) } else { right }
+        p.frame[at + x * 2] = left
+        p.frame[at + x * 2 + 1] = right
+        if !interlaced {
+            p.frame[at + WIDTH + x * 2] = left
+            p.frame[at + WIDTH + x * 2 + 1] = right
+        }
+    }
+}
+
+priv fn rgb(c: u64, light: u64) -> u32 {
+    let r = widen(c & 31) * light / 15
+    let g = widen(c >> 5 & 31) * light / 15
+    let b = widen(c >> 10 & 31) * light / 15
+    (r << 16 | g << 8 | b).to_u32()
+}
+
+priv fn widen(v: u64) -> u64 { v << 3 | v >> 2 }

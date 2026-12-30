@@ -1,0 +1,136 @@
+namespace snes.ppu
+
+priv fn poke(mut p: Ppu, regs: [(u64, u8)]) {
+    for r in regs { p.write(r.0, r.1) }
+}
+
+priv fn set_color(mut p: Ppu, index: u8, c: u16) {
+    p.write(0x21, index)
+    p.write(0x22, c.to_u8())
+    p.write(0x22, (c >> 8).to_u8())
+}
+
+/// Colour of pixel `x` on the first line.
+priv fn shown(p: Ppu, x: u64) -> u32 { p.frame[x * 2 + 1] }
+
+/// Full brightness, mode 1, BG1 on: map at word $0400, tiles at $1000, tile 1 solid colour 1.
+priv fn scene() -> Ppu {
+    let p = Ppu.new()
+    poke(mut p, [(0x00, 0x0F), (0x05, 1), (0x07, 4), (0x0B, 1), (0x2C, 1), (0x15, 0x80)])
+    for i in 0..8u64 { p.vram[0x1010 + i] = 0x00FF }
+    set_color(mut p, 0, 0x7C00)
+    set_color(mut p, 1, 0x001F)
+    p.vram[0x0400] = 1
+    p
+}
+
+test "draws a tile over the backdrop" {
+    let p = scene()
+    p.render_line(1)
+    assert shown(p, 0) == 0xFF0000
+    assert shown(p, 7) == 0xFF0000
+    assert shown(p, 8) == 0x0000FF
+}
+
+test "scrolls a background" {
+    let p = scene()
+    poke(mut p, [(0x0D, 4), (0x0D, 0)])
+    p.render_line(1)
+    assert shown(p, 3) == 0xFF0000
+    assert shown(p, 4) == 0x0000FF
+}
+
+test "forced blank is black" {
+    let p = scene()
+    p.write(0x00, 0x8F)
+    p.render_line(1)
+    assert shown(p, 0) == 0
+}
+
+test "a sprite covers a low-priority tile" {
+    let p = scene()
+    p.write(0x2C, 0x11)
+    p.write(0x01, 0)
+    for i in 0..8u64 { p.vram[0x20 + i] = 0x00FF }
+    set_color(mut p, 129, 0x03E0)
+    for n in 0..128u64 { p.oam[n * 4 + 1] = 240 }
+    p.oam[0] = 4
+    p.oam[1] = 0
+    p.oam[2] = 2
+    p.oam[3] = 0x20
+    p.render_line(1)
+    assert shown(p, 3) == 0xFF0000
+    assert shown(p, 4) == 0x00FF00
+    assert shown(p, 12) == 0x0000FF
+}
+
+test "a window hides a layer" {
+    let p = scene()
+    poke(mut p, [(0x23, 2), (0x26, 0), (0x27, 3), (0x2E, 1)])
+    p.render_line(1)
+    assert shown(p, 3) == 0x0000FF
+    assert shown(p, 4) == 0xFF0000
+}
+
+test "adds the fixed colour" {
+    let p = scene()
+    poke(mut p, [(0x31, 1), (0x32, 0x5F)])
+    p.render_line(1)
+    assert shown(p, 0) == 0xFFFF00
+    assert shown(p, 8) == 0x0000FF
+}
+
+test "mode 7 identity shows the map" {
+    let p = Ppu.new()
+    poke(mut p, [(0x00, 0x0F), (0x05, 7), (0x2C, 1), (0x1B, 0), (0x1B, 1), (0x1E, 0), (0x1E, 1)])
+    set_color(mut p, 5, 0x001F)
+    p.vram[1] = 1
+    for i in 0..64u64 { p.vram[64 + i] = 0x0500 | p.vram[64 + i] & 0xFF }
+    p.render_line(1)
+    assert shown(p, 7) == 0
+    assert shown(p, 8) == 0xFF0000 && shown(p, 15) == 0xFF0000
+    assert shown(p, 16) == 0
+}
+
+test "steps the video address after the high byte" {
+    let p = Ppu.new()
+    poke(mut p, [(0x15, 0x80), (0x16, 0x34), (0x17, 0x12), (0x18, 1), (0x19, 2), (0x18, 3), (0x19, 4)])
+    assert p.vram[0x1234] == 0x0201 && p.vram[0x1235] == 0x0403
+}
+
+test "multiplies through the matrix registers" {
+    let p = Ppu.new()
+    poke(mut p, [(0x1B, 0x00), (0x1B, 0x01), (0x1C, 0), (0x1C, 0xFF)])
+    assert p.read(0x34, 0) == 0x00 && p.read(0x35, 0) == 0xFF && p.read(0x36, 0) == 0xFF
+}
+
+test "mode 5 puts the sub screen between the main pixels" {
+    let p = scene()
+    poke(mut p, [(0x05, 5), (0x2D, 1)])
+    // Rightmost column only: seen by the main screen at pixel 3.
+    for i in 0..8u64 { p.vram[0x1010 + i] = 0x0001 }
+    p.render_line(1)
+    assert p.frame[6] == 0x0000FF
+    assert p.frame[7] == 0xFF0000
+}
+
+test "interlace fills every other row" {
+    let p = scene()
+    p.write(0x33, 1)
+    p.field = true
+    p.render_line(1)
+    assert p.frame[0] == 0
+    assert p.frame[WIDTH] == 0xFF0000
+}
+
+test "a hi-res mosaic counts half-pixels" {
+    let p = scene()
+    poke(mut p, [(0x05, 5), (0x2D, 1)])
+    // Every other half-pixel of the tile is clear.
+    for i in 0..8u64 { p.vram[0x1010 + i] = 0x00AA }
+    p.render_line(1)
+    assert p.frame[0] == 0xFF0000 && p.frame[1] == 0x0000FF
+    p.write(0x06, 0x11)
+    p.render_line(1)
+    for x in 0..8u64 { assert p.frame[x] == 0xFF0000 }
+}
