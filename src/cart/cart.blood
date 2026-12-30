@@ -1,0 +1,91 @@
+/// Cartridge image: finds the internal header and says how the ROM is mapped.
+namespace snes.cart
+
+@derive(Copy, Eq, Show)
+pub enum Mapping { LoRom, HiRom, ExHiRom }
+
+@derive(Copy, Eq, Show)
+pub enum CartError { TooSmall, NoHeader }
+
+pub struct Header {
+    pub title: str,
+    pub mapping: Mapping,
+    pub fast: bool,
+    pub chipset: u8,
+    pub ram_bytes: u64,
+    pub pal: bool,
+    pub checksum: u16,
+    pub complement: u16,
+    pub reset: u16,
+}
+
+/// Copier dumps carry 512 extra bytes in front of the image.
+pub fn copier_bytes(file: [u8]) -> u64 {
+    if file.len() % 1024 == 512 { 512 } else { 0 }
+}
+
+/// Reads the header of `rom`, which has no copier bytes.
+pub fn parse(rom: [u8]) -> Header fails { CartError } {
+    if rom.len() < 0x8000 { fail .TooSmall }
+    let best: u64 = 0
+    let mapping = Mapping.LoRom
+    for m in [Mapping.LoRom, Mapping.HiRom, Mapping.ExHiRom] {
+        let s = score(rom, m)
+        if s > best {
+            best = s
+            mapping = m
+        }
+    }
+    if best == 0 { fail .NoHeader }
+    let at = header_at(mapping)
+    let ram = rom[at + 0x18].to_u64()
+    let country = rom[at + 0x19]
+    Header {
+        title: title(rom[at..at + 21]),
+        mapping,
+        fast: rom[at + 0x15] & 0x10 != 0,
+        chipset: rom[at + 0x16],
+        ram_bytes: if ram == 0 || ram > 9 { 0 } else { 1024u64 << ram },
+        pal: country >= 2 && country <= 12,
+        checksum: word(rom, at + 0x1E),
+        complement: word(rom, at + 0x1C),
+        reset: word(rom, at + 0x3C),
+    }
+}
+
+priv fn header_at(m: Mapping) -> u64 {
+    match m {
+        .LoRom => 0x7FC0,
+        .HiRom => 0xFFC0,
+        .ExHiRom => 0x40FFC0,
+    }
+}
+
+priv fn word(d: [u8], at: u64) -> u16 {
+    d[at].to_u16() | d[at + 1].to_u16() << 8
+}
+
+/// How much the bytes at a mapping's header position look like a header. 0 rules it out.
+priv fn score(rom: [u8], m: Mapping) -> u64 {
+    let at = header_at(m)
+    if rom.len() < at + 0x40 { return 0 }
+    if word(rom, at + 0x3C) < 0x8000 { return 0 }
+    let s: u64 = 1
+    if word(rom, at + 0x1C) ^ word(rom, at + 0x1E) == 0xFFFF { s += 4 }
+    let mode = rom[at + 0x15] & 0x0F
+    let fits = match m {
+        .LoRom => mode == 0 || mode == 2 || mode == 3,
+        .HiRom => mode == 1 || mode == 10,
+        .ExHiRom => mode == 5,
+    }
+    if fits { s += 2 }
+    s
+}
+
+priv fn title(raw: [u8]) -> str {
+    let out = ""
+    for b in raw {
+        out.push_byte(if b >= 0x20 && b < 0x7F { b } else { '?' })
+    }
+    out.trim().clone()
+}

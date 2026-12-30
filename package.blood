@@ -1,0 +1,9 @@
+Package {
+    name: "snes"
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }]
+    // Live sound goes through the system's OpenAL.
+    ffi: .Some { value: Ffi {
+        symbols: ["al*"]
+        macos: Link { frameworks: ["OpenAL"] }
+    } }
+}

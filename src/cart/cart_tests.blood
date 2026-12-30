@@ -1,0 +1,43 @@
+namespace snes.cart
+
+priv fn image(size: u64, at: u64, mode: u8) -> Vec<u8> {
+    let rom = Vec.filled<u8>(size, 0)
+    let name = std.bytes.of_str("BLOOD TEST           ")
+    for i in 0..21u64 { rom[at + i] = name[i] }
+    rom[at + 0x15] = mode
+    rom[at + 0x18] = 3
+    rom[at + 0x19] = 1
+    rom[at + 0x1C] = 0xCB
+    rom[at + 0x1D] = 0xED
+    rom[at + 0x1E] = 0x34
+    rom[at + 0x1F] = 0x12
+    rom[at + 0x3D] = 0x80
+    rom
+}
+
+test "reads a LoROM header" {
+    let h = parse(image(0x8000, 0x7FC0, 0x20))?
+    assert h.title == "BLOOD TEST"
+    assert h.mapping == Mapping.LoRom
+    assert !h.fast && !h.pal
+    assert h.ram_bytes == 8192
+    assert h.checksum == 0x1234
+    assert h.reset == 0x8000
+}
+
+test "reads a fast HiROM header" {
+    let h = parse(image(0x10000, 0xFFC0, 0x31))?
+    assert h.mapping == Mapping.HiRom
+    assert h.fast
+}
+
+test "refuses an image without a header" {
+    let blank = Vec.filled<u8>(0x8000, 0)
+    let refused = try { parse(blank)?; false } catch { CartError.NoHeader => true, CartError.TooSmall => false }
+    assert refused
+}
+
+test "finds copier bytes" {
+    assert copier_bytes(Vec.filled<u8>(0x8200, 0)) == 512
+    assert copier_bytes(Vec.filled<u8>(0x8000, 0)) == 0
+}
