@@ -1,0 +1,56 @@
+namespace snes.machine
+
+priv fn put(mut rom: Vec<u8>, at: u64, bytes: [u8]) {
+    for i in 0..bytes.len() { rom[at + i] = bytes[i] }
+}
+
+/// A 32 KiB game that copies 4 bytes to $7E1000 by DMA, stores $5A in its save memory and then waits.
+/// Each vertical blank counts up $10 and keeps the high byte of controller 1 in $11.
+priv fn game() -> Machine fails { snes.cart.CartError } {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    put(mut rom, 0x0000, [
+        0xA9, 0x80, 0x8D, 0x01, 0x43, 0x9C, 0x00, 0x43, // to $2180, one byte at a time
+        0x9C, 0x02, 0x43, 0xA9, 0x81, 0x8D, 0x03, 0x43, 0x9C, 0x04, 0x43, // from $00:8100
+        0xA9, 0x04, 0x8D, 0x05, 0x43, 0x9C, 0x06, 0x43, // 4 bytes
+        0x9C, 0x81, 0x21, 0xA9, 0x10, 0x8D, 0x82, 0x21, 0x9C, 0x83, 0x21, // WRAM address $1000
+        0xA9, 0x01, 0x8D, 0x0B, 0x42, // start
+        0xA9, 0x5A, 0x8F, 0x00, 0x00, 0x70, // save memory
+        0xA9, 0x81, 0x8D, 0x00, 0x42, // interrupt and controller reading on
+        0x80, 0xFE,
+    ])
+    put(mut rom, 0x0080, [0xE6, 0x10, 0xAD, 0x19, 0x42, 0x85, 0x11, 0x40])
+    put(mut rom, 0x0100, [1, 2, 3, 4])
+    put(mut rom, 0x7FD5, [0x20, 0x02, 0x05, 0x03, 0x01])
+    put(mut rom, 0x7FFA, [0x80, 0x80, 0x00, 0x80])
+    Machine.new(rom, snes.cart.parse(rom)?)
+}
+
+test "DMA copies to work memory" {
+    let m = game()?
+    m.run_frame()
+    for i in 0..4u64 { assert m.sys.ram[0x1000 + i].to_u64() == i + 1 }
+    assert m.sys.ram[0x1004] == 0x55
+}
+
+test "the game reaches its save memory" {
+    let m = game()?
+    m.run_frame()
+    assert m.sys.save.len() == 8192 && m.sys.save[0] == 0x5A
+}
+
+test "each picture interrupts once and reads the controller" {
+    let m = game()?
+    m.sys.pads[0] = START
+    m.run_frame()
+    let before = m.sys.ram[0x10]
+    for _ in 0..10 { m.run_frame() }
+    assert m.sys.ram[0x10] - before == 10
+    assert m.sys.ram[0x11] == 0x10
+}
+
+test "a picture makes its share of samples" {
+    let m = game()?
+    for _ in 0..60 { m.run_frame() }
+    let frames = m.sys.apu.samples.len() / 2
+    assert frames > 31_800 && frames < 32_050
+}

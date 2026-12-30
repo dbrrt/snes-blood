@@ -1,0 +1,598 @@
+/// The console: memory map, DMA, interrupts, controllers and the timing that ties the chips together.
+/// Time is counted in master clocks, 1364 to a line.
+namespace snes.machine
+
+priv const LINE: u64 = 1364
+/// Memory refresh stops the CPU for 40 clocks here.
+priv const REFRESH: u64 = 538
+/// The picture line is drawn, then HDMA runs, here.
+priv const HBLANK: u64 = 1104
+priv const NEVER: u64 = 1u64 << 40
+
+// Controller buttons, as bits of `System.pads`.
+pub const B: u64 = 0x8000
+pub const Y: u64 = 0x4000
+pub const SELECT: u64 = 0x2000
+pub const START: u64 = 0x1000
+pub const UP: u64 = 0x0800
+pub const DOWN: u64 = 0x0400
+pub const LEFT: u64 = 0x0200
+pub const RIGHT: u64 = 0x0100
+pub const A: u64 = 0x0080
+pub const X: u64 = 0x0040
+pub const L: u64 = 0x0020
+pub const R: u64 = 0x0010
+
+/// One DMA channel. `count` doubles as the indirect HDMA address.
+@derive(Copy)
+priv struct Channel {
+    control: u64 = 0xFF,
+    port: u64 = 0xFF,
+    at: u64 = 0xFFFF,
+    bank: u64 = 0xFF,
+    count: u64 = 0xFFFF,
+    count_bank: u64 = 0xFF,
+    table: u64 = 0xFFFF,
+    lines: u64 = 0xFF,
+    spare: u8 = 0xFF,
+    /// HDMA has work left in this frame, and moves data on the next line.
+    active: bool = false,
+    moving: bool = false,
+}
+
+/// Everything outside the CPU.
+pub struct System {
+    pub ppu: snes.ppu.Ppu,
+    pub apu: snes.apu.Apu,
+    pub ram: Vec<u8>,
+    /// Battery-backed or plain cartridge memory. Empty when there is none.
+    pub save: Vec<u8>,
+    /// Buttons held on the two controllers.
+    pub pads: [u64; 2] = [0, 0],
+    /// Counts pictures. It moves when the vertical blank begins.
+    pub frames: u64 = 0,
+    /// Master clocks per second.
+    pub rate: i64,
+
+    priv rom: Vec<u8>,
+    priv mapping: snes.cart.Mapping,
+    /// Clocks for ROM in banks $80 and up.
+    priv rom_speed: u64 = 8,
+    /// Last value on the data bus, which unmapped reads return.
+    priv bus: u8 = 0,
+
+    priv h: u64 = 0,
+    priv v: u64 = 0,
+    priv total_lines: u64,
+    /// Next fixed event of this line.
+    priv event: u64 = REFRESH,
+    priv irq_at: u64 = NEVER,
+    priv apu_clocks: u64 = 0,
+
+    priv nmitimen: u64 = 0,
+    priv nmi_flag: bool = false,
+    priv nmi_level: bool = false,
+    priv nmi_edge: bool = false,
+    priv timeup: bool = false,
+    priv htime: u64 = 0x1FF,
+    priv vtime: u64 = 0x1FF,
+
+    priv wmadd: u64 = 0,
+    priv wrio: u64 = 0xFF,
+    priv factor: u64 = 0xFF,
+    priv dividend: u64 = 0xFFFF,
+    priv quotient: u64 = 0,
+    priv product: u64 = 0,
+
+    priv strobe: bool = false,
+    priv shift: [u64; 2] = [0, 0],
+    priv auto: [u64; 2] = [0, 0],
+
+    priv channels: [Channel; 8] = [
+        Channel {}, Channel {}, Channel {}, Channel {}, Channel {}, Channel {}, Channel {}, Channel {},
+    ],
+    priv hdmaen: u64 = 0,
+}
+
+pub struct Machine {
+    pub cpu: snes.cpu.Cpu,
+    pub sys: System,
+}
+
+/// Where byte `at` of the address space lands in an image of `size` bytes.
+/// An image that is no power of two repeats its last part.
+priv fn mirror(at: u64, size: u64) -> u64 {
+    let base: u64 = 0
+    let left = size
+    let a = at
+    let bit = 1u64 << 23
+    while a >= left {
+        while a & bit == 0 { bit = bit >> 1 }
+        a -= bit
+        if left > bit {
+            left -= bit
+            base += bit
+        }
+        bit = bit >> 1
+    }
+    base + a
+}
+
+/// Builds a console around `rom`, which has no copier bytes, and resets it.
+pub fn Machine.new(rom: [u8], header: snes.cart.Header) -> Machine {
+    let size: u64 = 0x8000
+    while size < rom.len() { size *= 2 }
+    let image = Vec.filled<u8>(size, 0)
+    for i in 0..size { image[i] = rom[mirror(i, rom.len())] }
+    let ppu = snes.ppu.Ppu.new()
+    ppu.pal = header.pal
+    let sys = System {
+        ppu,
+        apu: snes.apu.Apu.new(),
+        ram: Vec.filled<u8>(0x20000, 0x55),
+        save: Vec.filled<u8>(header.ram_bytes, 0xFF),
+        rate: if header.pal { 21_281_370 } else { 21_477_272 },
+        rom: image,
+        mapping: header.mapping,
+        total_lines: if header.pal { 312 } else { 262 },
+    }
+    let m = Machine { cpu: snes.cpu.Cpu {}, sys }
+    m.cpu.reset(mut m.sys)
+    m
+}
+
+/// Runs one instruction.
+pub fn Machine.step(mut m: Machine) {
+    if m.sys.nmi_edge {
+        m.sys.nmi_edge = false
+        m.cpu.nmi = true
+    }
+    m.cpu.irq = m.sys.timeup
+    m.cpu.step(mut m.sys)
+}
+
+/// Runs until the next picture is finished.
+pub fn Machine.run_frame(mut m: Machine) {
+    let now = m.sys.frames
+    while m.sys.frames == now { m.step() }
+}
+
+// Time
+
+/// First line of the vertical blank.
+priv fn vblank_line(s: System) -> u64 { s.ppu.lines() + 1 }
+
+priv fn advance(mut s: System, clocks: u64) {
+    let old = s.h
+    s.h += clocks
+    s.apu_clocks += clocks
+    if s.irq_at <= s.h && s.irq_at > old { s.timeup = true }
+    while s.h >= s.event { run_event(mut s) }
+}
+
+priv fn run_event(mut s: System) {
+    if s.event == REFRESH {
+        s.event = HBLANK
+        s.h += 40
+        s.apu_clocks += 40
+        if s.irq_at <= s.h && s.irq_at > s.h - 40 { s.timeup = true }
+    } else if s.event == HBLANK {
+        s.event = LINE
+        if s.v < vblank_line(s) {
+            if s.v > 0 { s.ppu.render_line(s.v) }
+            if s.hdmaen != 0 { hdma_line(mut s) }
+        }
+    } else {
+        s.event = REFRESH
+        s.h -= LINE
+        next_line(mut s)
+        if s.irq_at <= s.h { s.timeup = true }
+    }
+}
+
+priv fn next_line(mut s: System) {
+    sync_apu(mut s)
+    s.v += 1
+    if s.v == s.total_lines {
+        s.v = 0
+        s.nmi_flag = false
+        update_nmi(mut s)
+        s.ppu.field = !s.ppu.field
+        s.ppu.start_frame()
+        hdma_start(mut s)
+    }
+    if s.v == vblank_line(s) {
+        s.frames += 1
+        s.nmi_flag = true
+        update_nmi(mut s)
+        s.ppu.start_vblank()
+        if s.nmitimen & 1 != 0 { s.auto = s.pads }
+    }
+    plan_irq(mut s)
+}
+
+priv fn update_nmi(mut s: System) {
+    let level = s.nmi_flag && s.nmitimen & 0x80 != 0
+    if level && !s.nmi_level { s.nmi_edge = true }
+    s.nmi_level = level
+}
+
+/// Works out where on this line the timer interrupt comes, if it does.
+priv fn plan_irq(mut s: System) {
+    s.irq_at = match s.nmitimen >> 4 & 3 {
+        0 => NEVER,
+        1 => s.htime * 4 + 14,
+        2 => if s.v == s.vtime { 10 } else { NEVER },
+        _ => if s.v == s.vtime { s.htime * 4 + 14 } else { NEVER },
+    }
+    if s.irq_at >= LINE { s.irq_at = NEVER }
+}
+
+priv fn sync_apu(mut s: System) {
+    s.apu.run(s.apu_clocks, s.rate)
+    s.apu_clocks = 0
+}
+
+// Memory map
+
+/// Clocks that one access to `at` takes.
+@inline
+priv fn speed(s: System, at: u64) -> u64 {
+    if at & 0x408000 != 0 { return if at & 0x800000 != 0 { s.rom_speed } else { 8 } }
+    let page = at & 0xFFFF
+    if page < 0x2000 || page >= 0x6000 { return 8 }
+    if page >= 0x4000 && page < 0x4200 { 12 } else { 6 }
+}
+
+/// Position in the ROM image, for addresses that are not RAM or registers.
+@inline
+priv fn rom_index(s: System, at: u64) -> u64 {
+    let i = match s.mapping {
+        .LoRom => (at >> 1 & 0x3F8000) | at & 0x7FFF,
+        .HiRom => at & 0x3FFFFF,
+        .ExHiRom => at & 0x3FFFFF | (if at & 0x800000 != 0 { 0 } else { 0x400000 }),
+    }
+    i & (s.rom.len() - 1)
+}
+
+/// Position in the save memory, or NEVER when `at` is somewhere else.
+priv fn save_index(s: System, at: u64) -> u64 {
+    if s.save.len() == 0 { return NEVER }
+    let bank = at >> 16 & 0x7F
+    let page = at & 0xFFFF
+    let i = if s.mapping == snes.cart.Mapping.LoRom {
+        if bank < 0x70 || page >= 0x8000 { return NEVER }
+        (bank & 15) << 15 | page
+    } else {
+        if bank < 0x20 || bank >= 0x40 || page < 0x6000 || page >= 0x8000 { return NEVER }
+        (bank & 0x1F) << 13 | page & 0x1FFF
+    }
+    i & (s.save.len() - 1)
+}
+
+/// Reads memory without registers and without taking time. DMA uses it for its memory side.
+priv fn peek(s: System, at: u64) -> u8 {
+    let bank = at >> 16
+    let page = at & 0xFFFF
+    if bank == 0x7E || bank == 0x7F { return s.ram[at & 0x1FFFF] }
+    if bank & 0x40 == 0 && page < 0x8000 {
+        if page < 0x2000 { return s.ram[page] }
+        if page < 0x6000 { return s.bus }
+        let i = save_index(s, at)
+        return if i == NEVER { s.bus } else { s.save[i] }
+    }
+    if bank & 0x40 != 0 {
+        let i = save_index(s, at)
+        if i != NEVER { return s.save[i] }
+    }
+    s.rom[rom_index(s, at)]
+}
+
+priv fn poke(mut s: System, at: u64, v: u8) {
+    let bank = at >> 16
+    if bank == 0x7E || bank == 0x7F {
+        s.ram[at & 0x1FFFF] = v
+    } else if bank & 0x40 == 0 && at & 0xFFFF < 0x2000 {
+        s.ram[at & 0x1FFF] = v
+    } else {
+        let i = save_index(s, at)
+        if i != NEVER { s.save[i] = v }
+    }
+}
+
+/// Whether `at` is in the register pages $2000-$5FFF of the system banks.
+@inline
+priv fn is_register(at: u64) -> bool {
+    at & 0x400000 == 0 && at & 0xFFFF >= 0x2000 && at & 0xFFFF < 0x6000
+}
+
+impl snes.cpu.Bus for System {
+    fn read(mut b: System, at: u32) -> u8 {
+        let a = at.to_u64()
+        advance(mut b, speed(b, a))
+        b.bus = if is_register(a) { read_register(mut b, a & 0xFFFF) } else { peek(b, a) }
+        b.bus
+    }
+
+    fn write(mut b: System, at: u32, v: u8) {
+        let a = at.to_u64()
+        advance(mut b, speed(b, a))
+        b.bus = v
+        if is_register(a) { write_register(mut b, a & 0xFFFF, v) } else { poke(mut b, a, v) }
+    }
+
+    fn idle(mut b: System) { advance(mut b, 6) }
+}
+
+// Registers
+
+/// Registers $2100-$21FF, which DMA reaches as its other side.
+priv fn read_port(mut s: System, port: u64) -> u8 {
+    if port < 0x40 {
+        s.ppu.h = s.h
+        s.ppu.v = s.v
+        return s.ppu.read(port, s.bus)
+    }
+    if port < 0x80 {
+        sync_apu(mut s)
+        return s.apu.read(port)
+    }
+    if port == 0x80 {
+        let v = s.ram[s.wmadd]
+        s.wmadd = (s.wmadd + 1) & 0x1FFFF
+        return v
+    }
+    s.bus
+}
+
+priv fn write_port(mut s: System, port: u64, value: u8) {
+    let v = value.to_u64()
+    if port < 0x40 {
+        s.ppu.write(port, value)
+    } else if port < 0x80 {
+        sync_apu(mut s)
+        s.apu.write(port, value)
+    } else {
+        match port {
+            0x80 => {
+                s.ram[s.wmadd] = value
+                s.wmadd = (s.wmadd + 1) & 0x1FFFF
+            }
+            0x81 => s.wmadd = s.wmadd & 0x1FF00 | v,
+            0x82 => s.wmadd = s.wmadd & 0x100FF | v << 8,
+            0x83 => s.wmadd = s.wmadd & 0xFFFF | (v & 1) << 16,
+            _ => {}
+        }
+    }
+}
+
+/// Next bit of a controller. After the 16 buttons it reads 1.
+priv fn next_button(mut s: System, pad: u64) -> u8 {
+    if s.strobe { return (s.pads[pad] >> 15).to_u8() }
+    let bit = (s.shift[pad] >> 15 & 1).to_u8()
+    s.shift[pad] = (s.shift[pad] << 1 | 1) & 0xFFFF
+    bit
+}
+
+priv fn read_register(mut s: System, at: u64) -> u8 {
+    if at >= 0x2100 && at < 0x2200 { return read_port(mut s, at & 0xFF) }
+    if at >= 0x4300 && at < 0x4380 { return read_channel(s, at >> 4 & 7, at & 15) }
+    match at {
+        0x4016 => s.bus & 0xFC | next_button(mut s, 0),
+        0x4017 => s.bus & 0xE0 | 0x1C | next_button(mut s, 1),
+        0x4210 => {
+            let v = (if s.nmi_flag { 0x80 } else { 0 }) | s.bus & 0x70 | 2
+            s.nmi_flag = false
+            update_nmi(mut s)
+            v
+        }
+        0x4211 => {
+            let v = (if s.timeup { 0x80 } else { 0 }) | s.bus & 0x7F
+            s.timeup = false
+            v
+        }
+        0x4212 => {
+            let first = vblank_line(s)
+            let v = s.bus & 0x3E
+            if s.v >= first { v = v | 0x80 }
+            if s.h < 4 || s.h >= 1096 { v = v | 0x40 }
+            if s.nmitimen & 1 != 0 && s.v >= first && s.v < first + 3 { v = v | 1 }
+            v
+        }
+        0x4213 => s.wrio.to_u8(),
+        0x4214 => s.quotient.to_u8(),
+        0x4215 => (s.quotient >> 8).to_u8(),
+        0x4216 => s.product.to_u8(),
+        0x4217 => (s.product >> 8).to_u8(),
+        0x4218 | 0x421A => s.auto[at >> 1 & 1].to_u8(),
+        0x4219 | 0x421B => (s.auto[at >> 1 & 1] >> 8).to_u8(),
+        0x421C | 0x421D | 0x421E | 0x421F => 0,
+        _ => s.bus,
+    }
+}
+
+priv fn write_register(mut s: System, at: u64, value: u8) {
+    if at >= 0x2100 && at < 0x2200 {
+        write_port(mut s, at & 0xFF, value)
+        return
+    }
+    if at >= 0x4300 && at < 0x4380 {
+        write_channel(mut s, at >> 4 & 7, at & 15, value)
+        return
+    }
+    let v = value.to_u64()
+    match at {
+        0x4016 => {
+            s.strobe = v & 1 != 0
+            if s.strobe { s.shift = s.pads }
+        }
+        0x4200 => {
+            s.nmitimen = v
+            if v & 0x30 == 0 { s.timeup = false }
+            update_nmi(mut s)
+            plan_irq(mut s)
+        }
+        0x4201 => {
+            if s.wrio & 0x80 != 0 && v & 0x80 == 0 {
+                s.ppu.h = s.h
+                s.ppu.v = s.v
+                s.ppu.latch()
+            }
+            s.wrio = v
+        }
+        0x4202 => s.factor = v,
+        0x4203 => { s.product = s.factor * v; s.quotient = v }
+        0x4204 => s.dividend = s.dividend & 0xFF00 | v,
+        0x4205 => s.dividend = s.dividend & 0xFF | v << 8,
+        0x4206 => {
+            s.quotient = if v == 0 { 0xFFFF } else { s.dividend / v }
+            s.product = if v == 0 { s.dividend } else { s.dividend % v }
+        }
+        0x4207 => { s.htime = s.htime & 0x100 | v; plan_irq(mut s) }
+        0x4208 => { s.htime = s.htime & 0xFF | (v & 1) << 8; plan_irq(mut s) }
+        0x4209 => { s.vtime = s.vtime & 0x100 | v; plan_irq(mut s) }
+        0x420A => { s.vtime = s.vtime & 0xFF | (v & 1) << 8; plan_irq(mut s) }
+        0x420B => if v != 0 { dma(mut s, v) },
+        0x420C => s.hdmaen = v,
+        0x420D => s.rom_speed = if v & 1 != 0 { 6 } else { 8 },
+        _ => {}
+    }
+}
+
+// DMA
+
+/// Port offsets of one transfer unit, by transfer mode.
+priv const UNIT: [[u64; 4]; 8] = [
+    [0, 0, 0, 0], [0, 1, 0, 1], [0, 0, 0, 0], [0, 0, 1, 1],
+    [0, 1, 2, 3], [0, 1, 0, 1], [0, 0, 0, 0], [0, 0, 1, 1],
+]
+priv const UNIT_BYTES: [u64; 8] = [1, 2, 2, 4, 4, 4, 2, 4]
+
+priv fn read_channel(s: System, n: u64, reg: u64) -> u8 {
+    let c = s.channels[n]
+    match reg {
+        0 => c.control.to_u8(),
+        1 => c.port.to_u8(),
+        2 => c.at.to_u8(),
+        3 => (c.at >> 8).to_u8(),
+        4 => c.bank.to_u8(),
+        5 => c.count.to_u8(),
+        6 => (c.count >> 8).to_u8(),
+        7 => c.count_bank.to_u8(),
+        8 => c.table.to_u8(),
+        9 => (c.table >> 8).to_u8(),
+        10 => c.lines.to_u8(),
+        11 | 15 => c.spare,
+        _ => s.bus,
+    }
+}
+
+priv fn write_channel(mut s: System, n: u64, reg: u64, value: u8) {
+    let v = value.to_u64()
+    let c = s.channels[n]
+    match reg {
+        0 => c.control = v,
+        1 => c.port = v,
+        2 => c.at = c.at & 0xFF00 | v,
+        3 => c.at = c.at & 0xFF | v << 8,
+        4 => c.bank = v,
+        5 => c.count = c.count & 0xFF00 | v,
+        6 => c.count = c.count & 0xFF | v << 8,
+        7 => c.count_bank = v,
+        8 => c.table = c.table & 0xFF00 | v,
+        9 => c.table = c.table & 0xFF | v << 8,
+        10 => c.lines = v,
+        11 | 15 => c.spare = value,
+        _ => {}
+    }
+    s.channels[n] = c
+}
+
+/// Moves one byte between memory and a port, in the direction the channel is set to.
+priv fn transfer(mut s: System, control: u64, at: u64, port: u64) {
+    if control & 0x80 == 0 {
+        s.bus = peek(s, at)
+        write_port(mut s, port & 0xFF, s.bus)
+    } else {
+        s.bus = read_port(mut s, port & 0xFF)
+        poke(mut s, at, s.bus)
+    }
+}
+
+/// Runs the channels in `mask` to their end while the CPU waits.
+priv fn dma(mut s: System, mask: u64) {
+    advance(mut s, 8)
+    for n in 0..8u64 {
+        if mask >> n & 1 == 0 { continue }
+        advance(mut s, 8)
+        let c = s.channels[n]
+        let step: u64 = match c.control >> 3 & 3 { 0 => 1, 2 => 0xFFFF, _ => 0 }
+        let left = if c.count == 0 { 0x10000 } else { c.count }
+        let at = c.at
+        for i in 0..left {
+            transfer(mut s, c.control, c.bank << 16 | at, c.port + UNIT[c.control & 7][i & 3])
+            at = (at + step) & 0xFFFF
+            advance(mut s, 8)
+        }
+        s.channels[n].at = at
+        s.channels[n].count = 0
+    }
+}
+
+/// Reads the next table byte of channel `n`.
+priv fn table_byte(mut s: System, n: u64) -> u64 {
+    let c = s.channels[n]
+    s.channels[n].table = (c.table + 1) & 0xFFFF
+    s.h += 8
+    s.apu_clocks += 8
+    peek(s, c.bank << 16 | c.table).to_u64()
+}
+
+/// Loads the next table entry of channel `n`. A line count of 0 ends the table.
+priv fn table_entry(mut s: System, n: u64) {
+    let lines = table_byte(mut s, n)
+    s.channels[n].lines = lines
+    if s.channels[n].control & 0x40 != 0 {
+        let lo = table_byte(mut s, n)
+        s.channels[n].count = lo | table_byte(mut s, n) << 8
+    }
+    s.channels[n].active = lines != 0
+    s.channels[n].moving = true
+}
+
+priv fn hdma_start(mut s: System) {
+    for n in 0..8u64 {
+        s.channels[n].active = false
+        if s.hdmaen >> n & 1 == 0 { continue }
+        s.channels[n].table = s.channels[n].at
+        table_entry(mut s, n)
+    }
+}
+
+priv fn hdma_line(mut s: System) {
+    s.h += 18
+    s.apu_clocks += 18
+    for n in 0..8u64 {
+        if s.hdmaen >> n & 1 == 0 || !s.channels[n].active { continue }
+        let c = s.channels[n]
+        if c.moving {
+            let unit = c.control & 7
+            for i in 0..UNIT_BYTES[unit] {
+                let at = if c.control & 0x40 != 0 {
+                    s.channels[n].count = (s.channels[n].count + 1) & 0xFFFF
+                    c.count_bank << 16 | (c.count + i) & 0xFFFF
+                } else {
+                    s.channels[n].table = (s.channels[n].table + 1) & 0xFFFF
+                    c.bank << 16 | (c.table + i) & 0xFFFF
+                }
+                transfer(mut s, c.control, at, c.port + UNIT[unit][i])
+                s.h += 8
+                s.apu_clocks += 8
+            }
+        }
+        let lines = (c.lines + 0xFF) & 0xFF
+        s.channels[n].lines = lines
+        s.channels[n].moving = lines & 0x80 != 0
+        if lines & 0x7F == 0 { table_entry(mut s, n) }
+    }
+}
