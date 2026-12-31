@@ -1,22 +1,37 @@
-/// Plays a game in a window: `play ROM`.
+/// Plays a game in a window: `play [ROM]`. Without a path it asks for the file.
 namespace snes.cli.play
+
+/// Lets the player choose a game file. Gives none when they cancel.
+priv fn choose() -> Option<str> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let options = ui.desktop.OpenFileOptions {
+        title: .Some("Choose a game"),
+        prompt: .Some("Play"),
+        allowed_extensions: ["sfc", "smc"],
+    }
+    let .Some(paths) = ui.desktop.open_files(options)? else { return .None }
+    if paths.len() == 0 { return .None }
+    .Some(paths[0].clone())
+}
 
 /// Nanoseconds of one picture, for pacing without sound.
 priv fn picture_time(pal: bool) -> u64 { if pal { 19_997_000 } else { 16_639_000 } }
 
-pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { std.sys.Host, ui.WindowHost, snes.host.OpenAl } {
+pub fn main() -> u8 fails { std.sys.IoError, ui.desktop.Error } {
+    provide { std.sys.Host, ui.WindowHost, ui.desktop.DesktopSys, ui.desktop.Host.Live, snes.host.OpenAl } {
         let args = std.os.args()
-        if args.len() != 1 {
-            std.sys.Stdio.write_out("usage: play ROM\n")?
+        if args.len() > 1 {
+            std.sys.Stdio.write_out("usage: play [ROM]\n")?
             return 2
         }
-        let .Some(game) = snes.cli.load(args[0])? else { return 1 }
-        if !game.load_save()? { return 1 }
-        let .Some(screen) = snes.host.Screen.open(game.title, 0) else {
+        // The file dialog only works once there is a window.
+        let .Some(screen) = snes.host.Screen.open("SNES", 0) else {
             std.sys.Stdio.write_out("could not open a window\n")?
             return 1
         }
+        let .Some(path) = if args.len() == 1 { Option.Some(args[0].clone()) } else { choose()? } else { return 0 }
+        let .Some(game) = snes.cli.load(path)? else { return 1 }
+        if !game.load_save()? { return 1 }
+        screen.set_title(game.title)
         let speaker = snes.host.Speaker.open()
         let next = std.sys.Clock.now()
         while !screen.closed {

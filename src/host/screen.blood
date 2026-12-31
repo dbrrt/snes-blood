@@ -30,6 +30,10 @@ pub fn Screen.open(title: str, kind: u64) -> Option<Screen> needs { ui.WindowHos
     })
 }
 
+pub fn Screen.set_title(s: Screen, title: str) needs { ui.WindowHost } {
+    let _ = ui.WindowHost.set_title(s.host, std.bytes.of_str(title))
+}
+
 /// Handles waiting events, or waits up to `wait_ms` for one.
 pub fn Screen.poll(mut s: Screen, wait_ms: u64) needs { ui.WindowHost } {
     let n = ui.WindowHost.poll(s.host, wait_ms, mut s.events)

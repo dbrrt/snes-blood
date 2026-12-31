@@ -10,6 +10,7 @@ colour math, hi-res and interlace), the SPC700 and its sound chip, DMA and HDMA,
 Needs macOS, and the Blood toolchain on `PATH` (built with v0.0.28). Bring your own game files.
 
 ```sh
+just play                    # choose the game in a file dialog
 just play path/to/game.sfc
 ```
 
