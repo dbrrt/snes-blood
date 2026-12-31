@@ -5,6 +5,15 @@ A Super Nintendo emulator written in Blood, with no other language in the reposi
 It has the 65C816 processor, both picture chips (all eight background modes, sprites, windows, mosaic,
 colour math, hi-res and interlace), the SPC700 and its sound chip, DMA and HDMA, two controllers and save memory.
 
+## Screenshots
+
+Super Metroid, running in the emulator.
+
+| | | |
+| --- | --- | --- |
+| ![Super Metroid title screen](docs/screenshots/super-metroid-title.png) | ![Super Metroid intro story](docs/screenshots/super-metroid-intro.png) | ![Super Metroid after the intro](docs/screenshots/super-metroid-station.png) |
+| ![Super Metroid gameplay demo](docs/screenshots/super-metroid-demo-1.png) | ![Super Metroid gameplay demo](docs/screenshots/super-metroid-demo-2.png) | ![Super Metroid gameplay demo](docs/screenshots/super-metroid-demo-3.png) |
+
 ## Play
 
 Needs macOS, and the Blood toolchain on `PATH` (built with v0.0.28). Bring your own game files.
