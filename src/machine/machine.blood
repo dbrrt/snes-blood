@@ -52,6 +52,8 @@ pub struct System {
     pub apu: snes.apu.Apu,
     pub gsu: snes.gsu.Gsu,
     pub has_gsu: bool,
+    pub cx4: snes.cx4.Cx4,
+    pub has_cx4: bool,
     pub ram: Vec<u8>,
     /// Battery-backed or plain cartridge memory. Empty when there is none.
     pub save: Vec<u8>,
@@ -79,6 +81,7 @@ pub struct System {
     priv irq_at: u64 = NEVER,
     priv apu_clocks: u64 = 0,
     priv gsu_clocks: u64 = 0,
+    priv cx4_clocks: u64 = 0,
 
     priv nmitimen: u64 = 0,
     priv nmi_flag: bool = false,
@@ -149,6 +152,8 @@ pub fn Machine.new(rom: [u8], header: snes.cart.Header) -> Machine {
         apu: snes.apu.Apu.new(),
         gsu: snes.gsu.Gsu.new(),
         has_gsu,
+        cx4: snes.cx4.Cx4.new(),
+        has_cx4: header.chip == snes.cart.Chip.Cx4,
         ram: Vec.filled<u8>(0x20000, 0x55),
         save: Vec.filled<u8>(header.ram_bytes, if fx_battery { 0 } else { 0xFF }),
         rate: if header.pal { 21_281_370 } else { 21_477_272 },
@@ -169,7 +174,7 @@ pub fn Machine.step(mut m: Machine) {
         m.sys.nmi_edge = false
         m.cpu.nmi = true
     }
-    m.cpu.irq = m.sys.timeup || (m.sys.has_gsu && m.sys.gsu.irq)
+    m.cpu.irq = m.sys.timeup || (m.sys.has_gsu && m.sys.gsu.irq) || (m.sys.has_cx4 && m.sys.cx4.irq)
     m.cpu.step(mut m.sys)
 }
 
@@ -188,10 +193,18 @@ priv fn advance(mut s: System, clocks: u64) {
     let old = s.h
     s.h += clocks
     s.apu_clocks += clocks
-    if s.has_gsu && s.gsu.g { s.gsu_clocks += clocks }
+    chip_time(mut s, clocks)
     if s.irq_at <= s.h && s.irq_at > old { s.timeup = true }
     while s.h >= s.event { run_event(mut s) }
     if s.has_gsu && s.gsu_clocks >= 64 { sync_gsu(mut s) }
+    if s.has_cx4 && s.cx4_clocks >= 64 { sync_cx4(mut s) }
+}
+
+/// Gives the cartridge's chip its share of the time that passes.
+@inline
+priv fn chip_time(mut s: System, clocks: u64) {
+    if s.has_gsu && s.gsu.g { s.gsu_clocks += clocks }
+    if s.has_cx4 && s.cx4.busy() { s.cx4_clocks += clocks }
 }
 
 priv fn run_event(mut s: System) {
@@ -199,7 +212,7 @@ priv fn run_event(mut s: System) {
         s.event = HBLANK
         s.h += 40
         s.apu_clocks += 40
-        if s.has_gsu && s.gsu.g { s.gsu_clocks += 40 }
+        chip_time(mut s, 40)
         if s.irq_at <= s.h && s.irq_at > s.h - 40 { s.timeup = true }
     } else if s.event == HBLANK {
         s.event = LINE
@@ -268,6 +281,12 @@ priv fn sync_gsu(mut s: System) {
     } else {
         s.gsu.run(clocks, s.rom, mut s.fx_ram)
     }
+}
+
+priv fn sync_cx4(mut s: System) {
+    let clocks = s.cx4_clocks
+    s.cx4_clocks = 0
+    if clocks > 0 { s.cx4.run(clocks, s.rom) }
 }
 
 // Memory map
@@ -386,6 +405,7 @@ priv fn peek(s: System, at: u64) -> u8 {
     if bank & 0x40 == 0 && page < 0x8000 {
         if page < 0x2000 { return s.ram[page] }
         if page < 0x6000 { return s.bus }
+        if s.has_cx4 { return s.cx4.read_io(page, s.bus) }
         let i = save_index(s, at)
         return if i == NEVER { s.bus } else { s.save[i] }
     }
@@ -406,6 +426,9 @@ priv fn poke(mut s: System, at: u64, v: u8) {
         s.ram[at & 0x1FFFF] = v
     } else if bank & 0x40 == 0 && at & 0xFFFF < 0x2000 {
         s.ram[at & 0x1FFF] = v
+    } else if s.has_cx4 && is_cx4(at) {
+        sync_cx4(mut s)
+        s.cx4.write_io(at & 0xFFFF, v, s.rom)
     } else {
         let i = save_index(s, at)
         if i != NEVER { s.save[i] = v }
@@ -418,10 +441,15 @@ priv fn is_register(at: u64) -> bool {
     at & 0x400000 == 0 && at & 0xFFFF >= 0x2000 && at & 0xFFFF < 0x6000
 }
 
+/// Whether `at` is in the Cx4 window $6000-$7FFF of the system banks.
+@inline
+priv fn is_cx4(at: u64) -> bool { at & 0x40E000 == 0x6000 }
+
 impl snes.cpu.Bus for System {
     fn read(mut b: System, at: u32) -> u8 {
         let a = at.to_u64()
         advance(mut b, speed(b, a))
+        if b.has_cx4 && is_cx4(a) { sync_cx4(mut b) }
         b.bus = if is_register(a) { read_register(mut b, a & 0xFFFF) } else { peek(b, a) }
         b.bus
     }
@@ -667,7 +695,7 @@ priv fn table_byte(mut s: System, n: u64) -> u64 {
     s.channels[n].table = (c.table + 1) & 0xFFFF
     s.h += 8
     s.apu_clocks += 8
-    if s.has_gsu && s.gsu.g { s.gsu_clocks += 8 }
+    chip_time(mut s, 8)
     peek(s, c.bank << 16 | c.table).to_u64()
 }
 
@@ -695,7 +723,7 @@ priv fn hdma_start(mut s: System) {
 priv fn hdma_line(mut s: System) {
     s.h += 18
     s.apu_clocks += 18
-    if s.has_gsu && s.gsu.g { s.gsu_clocks += 18 }
+    chip_time(mut s, 18)
     for n in 0..8u64 {
         if s.hdmaen >> n & 1 == 0 || !s.channels[n].active { continue }
         let c = s.channels[n]
@@ -712,7 +740,7 @@ priv fn hdma_line(mut s: System) {
                 transfer(mut s, c.control, at, c.port + UNIT[unit][i])
                 s.h += 8
                 s.apu_clocks += 8
-                if s.has_gsu && s.gsu.g { s.gsu_clocks += 8 }
+                chip_time(mut s, 8)
             }
         }
         let lines = (c.lines + 0xFF) & 0xFF

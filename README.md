@@ -49,13 +49,14 @@ just run path/to/game.sfc --frames 600 --shot picture.ppm --sound sound.wav --ho
 | `src/ppu` | Pictures |
 | `src/apu` | SPC700 and sound chip |
 | `src/gsu` | Super FX (MARIO / GSU) coprocessor |
+| `src/cx4` | Cx4 coprocessor (Mega Man X2 and X3) |
 | `src/machine` | Memory map, DMA, interrupts and timing |
 | `src/host` | Window, keys and live sound |
 | `src/cli` | The two programs |
 
 ## Limits
 
-- Games with extra chips other than Super FX (SA-1, DSP-1 and others) are not supported.
+- Games with extra chips other than Super FX and Cx4 (SA-1, DSP-1 and others) are not supported.
 - The second controller works in the machine but has no keys.
 - There is no reset key, save state or fast forward.
 - Live sound uses OpenAL, set up for macOS only.

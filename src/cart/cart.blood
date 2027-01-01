@@ -5,7 +5,7 @@ namespace snes.cart
 pub enum Mapping { LoRom, HiRom, ExHiRom }
 
 @derive(Copy, Eq, Show)
-pub enum Chip { None, SuperFx, Other }
+pub enum Chip { None, SuperFx, Cx4, Other }
 
 @derive(Copy, Eq, Show)
 pub enum CartError { TooSmall, NoHeader }
@@ -47,6 +47,8 @@ pub fn parse(rom: [u8]) -> Header fails { CartError } {
     let is_superfx = chipset == 0x13 || chipset == 0x14 || chipset == 0x15 || chipset == 0x1A
     let chip = if is_superfx {
         Chip.SuperFx
+    } else if chipset & 0xF0 == 0xF0 && rom[at - 1] == 0x10 {
+        Chip.Cx4
     } else if chipset & 0x0F >= 3 {
         Chip.Other
     } else {

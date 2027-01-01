@@ -1,0 +1,602 @@
+/// Cx4 (Hitachi HG51B169) coprocessor of Mega Man X2 and X3: 24-bit core, program cache, data memory and DMA.
+/// Save memory on its bus is left out, as neither game has any.
+namespace snes.cx4
+
+priv const MASK: u64 = 0xFFFFFF
+priv const SIGN: u64 = 0x800000
+/// Cache page address that matches no program.
+priv const EMPTY: u64 = 1u64 << 40
+priv const RAM_BYTES: u64 = 0xC00
+
+/// Values of registers $50-$5F.
+priv const FIXED: [u64; 16] = [
+    0x000000, 0xFFFFFF, 0x00FF00, 0xFF0000, 0x00FFFF, 0xFFFF00, 0x800000, 0x7FFFFF,
+    0x008000, 0x007FFF, 0xFF7FFF, 0xFFFF7F, 0x010000, 0xFEFFFF, 0x000100, 0x00FEFF,
+]
+/// Left shifts of the accumulator, by bits 8 and 9 of an instruction.
+priv const SHIFTS: [u64; 4] = [0, 1, 8, 16]
+
+// Tables of the data ROM. Angles are n/128 of a right angle.
+
+/// sin, times 2^24.
+priv const SINE: [u64; 128] = [
+    0x000000, 0x03243A, 0x064855, 0x096C32, 0x0C8FB2, 0x0FB2B7, 0x12D520, 0x15F6D0,
+    0x1917A6, 0x1C3785, 0x1F564E, 0x2273E1, 0x259020, 0x28AAED, 0x2BC428, 0x2EDBB3,
+    0x31F170, 0x350540, 0x381704, 0x3B269F, 0x3E33F2, 0x413EE0, 0x444749, 0x474D10,
+    0x4A5018, 0x4D5043, 0x504D72, 0x534789, 0x563E69, 0x5931F7, 0x5C2214, 0x5F0EA4,
+    0x61F78A, 0x64DCA9, 0x67BDE5, 0x6A9B20, 0x6D7440, 0x704927, 0x7319BA, 0x75E5DD,
+    0x78AD74, 0x7B7065, 0x7E2E93, 0x80E7E4, 0x839C3C, 0x864B82, 0x88F59A, 0x8B9A6B,
+    0x8E39D9, 0x90D3CC, 0x93682A, 0x95F6D9, 0x987FBF, 0x9B02C5, 0x9D7FD1, 0x9FF6CA,
+    0xA26799, 0xA4D224, 0xA73655, 0xA99414, 0xABEB49, 0xAE3BDD, 0xB085BA, 0xB2C8C9,
+    0xB504F3, 0xB73A22, 0xB96841, 0xBB8F3A, 0xBDAEF9, 0xBFC767, 0xC1D870, 0xC3E200,
+    0xC5E403, 0xC7DE65, 0xC9D112, 0xCBBBF7, 0xCD9F02, 0xCF7A1F, 0xD14D3D, 0xD31848,
+    0xD4DB31, 0xD695E4, 0xD84852, 0xD9F269, 0xDB941A, 0xDD2D53, 0xDEBE05, 0xE04621,
+    0xE1C597, 0xE33C59, 0xE4AA59, 0xE60F87, 0xE76BD7, 0xE8BF3B, 0xEA09A6, 0xEB4B0B,
+    0xEC835E, 0xEDB293, 0xEED89D, 0xEFF573, 0xF10908, 0xF21352, 0xF31447, 0xF40BDD,
+    0xF4FA0A, 0xF5DEC6, 0xF6BA07, 0xF78BC5, 0xF853F7, 0xF91297, 0xF9C79D, 0xFA7301,
+    0xFB14BE, 0xFBACCD, 0xFC3B27, 0xFCBFC9, 0xFD3AAB, 0xFDABCB, 0xFE1323, 0xFE70AF,
+    0xFEC46D, 0xFF0E57, 0xFF4E6D, 0xFF84AB, 0xFFB10F, 0xFFD397, 0xFFEC43, 0xFFFB10,
+]
+
+/// arcsin(n/128), with a right angle as 2^23.
+priv const ARCSINE: [u64; 128] = [
+    0x000000, 0x00A2F9, 0x0145F6, 0x01E8F8, 0x028C01, 0x032F14, 0x03D234, 0x047564,
+    0x0518A5, 0x05BBFB, 0x065F68, 0x0702EF, 0x07A692, 0x084A54, 0x08EE38, 0x099240,
+    0x0A366E, 0x0ADAC7, 0x0B7F4C, 0x0C2401, 0x0CC8E7, 0x0D6E02, 0x0E1355, 0x0EB8E3,
+    0x0F5EAE, 0x1004B9, 0x10AB08, 0x11519E, 0x11F87D, 0x129FA9, 0x134725, 0x13EEF4,
+    0x149719, 0x153F99, 0x15E875, 0x1691B2, 0x173B53, 0x17E55C, 0x188FD1, 0x193AB4,
+    0x19E60A, 0x1A91D8, 0x1B3E20, 0x1BEAE7, 0x1C9831, 0x1D4602, 0x1DF45F, 0x1EA34C,
+    0x1F52CE, 0x2002EA, 0x20B3A3, 0x216500, 0x221705, 0x22C9B8, 0x237D1E, 0x24313C,
+    0x24E618, 0x259BB9, 0x265224, 0x27095F, 0x27C171, 0x287A61, 0x293436, 0x29EEF6,
+    0x2AAAAA, 0x2B6759, 0x2C250A, 0x2CE3C7, 0x2DA398, 0x2E6485, 0x2F2699, 0x2FE9DC,
+    0x30AE59, 0x31741B, 0x323B2C, 0x330398, 0x33CD6B, 0x3498B1, 0x356578, 0x3633CE,
+    0x3703C1, 0x37D560, 0x38A8BB, 0x397DE4, 0x3A54EC, 0x3B2DE6, 0x3C08E6, 0x3CE601,
+    0x3DC54D, 0x3EA6E3, 0x3F8ADC, 0x407152, 0x415A62, 0x42462C, 0x4334D0, 0x442671,
+    0x451B37, 0x46134A, 0x470ED6, 0x480E0C, 0x491120, 0x4A184C, 0x4B23CD, 0x4C33EA,
+    0x4D48EC, 0x4E6327, 0x4F82F9, 0x50A8C9, 0x51D50A, 0x53083F, 0x5442FC, 0x5585EA,
+    0x56D1CC, 0x582782, 0x598815, 0x5AF4BC, 0x5C6EED, 0x5DF86C, 0x5F9369, 0x6142A3,
+    0x6309A5, 0x64ED1E, 0x66F381, 0x692617, 0x6B9322, 0x6E52A5, 0x71937C, 0x75CEB4,
+]
+
+/// tan, times 2^16.
+priv const TANGENT: [u64; 128] = [
+    0x000000, 0x000324, 0x000648, 0x00096D, 0x000C93, 0x000FBA, 0x0012E2, 0x00160B,
+    0x001936, 0x001C63, 0x001F93, 0x0022C4, 0x0025F9, 0x002930, 0x002C6B, 0x002FA9,
+    0x0032EB, 0x003632, 0x00397C, 0x003CCB, 0x00401F, 0x004379, 0x0046D8, 0x004A3D,
+    0x004DA8, 0x005119, 0x005492, 0x005811, 0x005B99, 0x005F28, 0x0062C0, 0x006660,
+    0x006A09, 0x006DBC, 0x00717A, 0x007541, 0x007914, 0x007CF2, 0x0080DC, 0x0084D2,
+    0x0088D5, 0x008CE6, 0x009105, 0x009533, 0x009970, 0x009DBE, 0x00A21C, 0x00A68B,
+    0x00AB0D, 0x00AFA2, 0x00B44B, 0x00B909, 0x00BDDC, 0x00C2C6, 0x00C7C8, 0x00CCE3,
+    0x00D218, 0x00D767, 0x00DCD3, 0x00E25D, 0x00E806, 0x00EDCF, 0x00F3BB, 0x00F9CA,
+    0x010000, 0x01065C, 0x010CE2, 0x011394, 0x011A73, 0x012183, 0x0128C6, 0x01303E,
+    0x0137EF, 0x013FDC, 0x014808, 0x015077, 0x01592D, 0x01622D, 0x016B7D, 0x017522,
+    0x017F21, 0x018980, 0x019444, 0x019F76, 0x01AB1C, 0x01B73E, 0x01C3E7, 0x01D11F,
+    0x01DEF1, 0x01ED69, 0x01FC95, 0x020C83, 0x021D44, 0x022EE9, 0x024186, 0x025533,
+    0x026A09, 0x028025, 0x0297A7, 0x02B0B5, 0x02CB78, 0x02E823, 0x0306EC, 0x032815,
+    0x034BEB, 0x0372C6, 0x039D10, 0x03CB47, 0x03FE02, 0x0435F7, 0x047405, 0x04B93F,
+    0x0506FF, 0x055EF9, 0x05C35D, 0x063709, 0x06BDCF, 0x075CE6, 0x081B97, 0x09046D,
+    0x0A2736, 0x0B9CC6, 0x0D8E81, 0x1046E9, 0x145AFF, 0x1B2671, 0x28BC48, 0x517BB5,
+]
+
+pub struct Cx4 {
+    /// Interrupt output to the SNES. Set by STOP unless $7F51 turns it off.
+    pub irq: bool = false,
+    pub running: bool = false,
+
+    // Core registers.
+    priv a: u64 = 0,
+    priv p: u64 = 0,
+    priv pb: u64 = 0,
+    priv pc: u64 = 0,
+    priv n: bool = false,
+    priv z: bool = false,
+    priv c: bool = false,
+    priv v: bool = false,
+    priv mul_hi: u64 = 0,
+    priv mul_lo: u64 = 0,
+    priv mdr: u64 = 0,
+    priv mar: u64 = 0,
+    priv dpr: u64 = 0,
+    priv rom_buf: u64 = 0,
+    priv ram_buf: u64 = 0,
+    priv r: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    /// Return addresses, newest first, as bank << 8 | pc.
+    priv stack: [u64; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+
+    priv ram: Vec<u8>,
+    priv table: Vec<u64>,
+    /// Two pages of 256 instructions.
+    priv cache: Vec<u64>,
+    priv cached: [u64; 2] = [EMPTY, EMPTY],
+    priv locked: [bool; 2] = [false, false],
+    priv page: u64 = 0,
+
+    // Interface registers ($7F40-$7F7F).
+    priv source: u64 = 0,
+    priv length: u64 = 0,
+    priv target: u64 = 0,
+    priv base: u64 = 0,
+    priv start_bank: u64 = 0,
+    priv start_pc: u64 = 0,
+    priv wait_rom: u64 = 3,
+    priv wait_ram: u64 = 3,
+    priv irq_off: bool = false,
+    priv one_rom: bool = true,
+    priv vectors: [u8; 32] = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ],
+
+    /// Cycles until the bus access under way ends. 0 when there is none.
+    priv pending: u64 = 0,
+    priv pending_write: bool = false,
+    priv pending_at: u64 = 0,
+    /// Cycles the core still waits for DMA or a cache fill.
+    priv stall: u64 = 0,
+    /// Time owed to the chip, in 1/20 master clocks.
+    priv clocks: i64 = 0,
+}
+
+pub fn Cx4.new() -> Cx4 {
+    Cx4 {
+        ram: Vec.filled<u8>(RAM_BYTES, 0),
+        table: data_rom(),
+        cache: Vec.filled<u64>(512, 0),
+    }
+}
+
+/// Whether the chip needs time.
+@inline
+pub fn Cx4.busy(c: Cx4) -> bool { c.running || c.stall > 0 }
+
+/// The 1024 constants in the chip: 1/n, square root, sine, arcsine, tangent and cosine.
+priv fn data_rom() -> Vec<u64> {
+    let t = Vec.filled<u64>(1024, MASK)
+    for i in 1..256u64 { t[i] = 0x800000 / i }
+    for i in 0..256u64 { t[0x100 + i] = root(i << 40) }
+    for i in 0..128u64 {
+        t[0x200 + i] = SINE[i]
+        t[0x280 + i] = ARCSINE[i]
+        t[0x300 + i] = TANGENT[i]
+        if i > 0 { t[0x380 + i] = SINE[128 - i] }
+    }
+    t
+}
+
+/// Square root, rounded down, of a number below 2^48.
+priv fn root(n: u64) -> u64 {
+    let out: u64 = 0
+    let bit = 1u64 << 23
+    while bit > 0 {
+        let next = out | bit
+        if next * next <= n { out = next }
+        bit = bit >> 1
+    }
+    out
+}
+
+// SNES side ($6000-$7FFF)
+
+/// Data memory is at $6000-$6BFF and $7000-$7BFF, the interface registers in the rest.
+pub fn Cx4.read_io(c: Cx4, at: u64, open_bus: u8) -> u8 {
+    let i = at & 0xFFF
+    if i < RAM_BYTES { return c.ram[i] }
+    let reg = 0x7000 | i
+    if reg >= 0x7F80 && reg & 0x3F < 0x30 {
+        let n = reg & 0x3F
+        return byte(c.r[n / 3], n % 3)
+    }
+    if reg >= 0x7F60 && reg < 0x7F80 { return c.vectors[reg & 31] }
+    match reg {
+        0x7F40 | 0x7F41 | 0x7F42 => byte(c.source, reg - 0x7F40),
+        0x7F43 | 0x7F44 => byte(c.length, reg - 0x7F43),
+        0x7F45 | 0x7F46 | 0x7F47 => byte(c.target, reg - 0x7F45),
+        0x7F48 => c.page.to_u8(),
+        0x7F49 | 0x7F4A | 0x7F4B => byte(c.base, reg - 0x7F49),
+        0x7F4C => (if c.locked[0] { 1 } else { 0 }) | (if c.locked[1] { 2 } else { 0 }),
+        0x7F4D | 0x7F4E => byte(c.start_bank, reg - 0x7F4D),
+        0x7F4F => c.start_pc.to_u8(),
+        0x7F50 => (c.wait_rom << 4 | c.wait_ram).to_u8(),
+        0x7F51 => if c.irq_off { 1 } else { 0 },
+        0x7F52 => if c.one_rom { 1 } else { 0 },
+        0x7F53 | 0x7F54 | 0x7F55 | 0x7F56 | 0x7F57 | 0x7F59 | 0x7F5B | 0x7F5C | 0x7F5D | 0x7F5E | 0x7F5F => {
+            (if c.irq { 0x02 } else { 0 })
+                | (if c.running { 0x40 } else { 0 })
+                | (if c.stall > 0 || c.pending > 0 { 0x80 } else { 0 })
+        }
+        _ => open_bus,
+    }
+}
+
+pub fn Cx4.write_io(mut c: Cx4, at: u64, value: u8, rom: [u8]) {
+    let i = at & 0xFFF
+    if i < RAM_BYTES {
+        c.ram[i] = value
+        return
+    }
+    let v = value.to_u64()
+    let reg = 0x7000 | i
+    if reg >= 0x7F80 && reg & 0x3F < 0x30 {
+        let n = reg & 0x3F
+        c.r[n / 3] = with_byte(c.r[n / 3], n % 3, v)
+        return
+    }
+    if reg >= 0x7F60 && reg < 0x7F80 {
+        c.vectors[reg & 31] = value
+        return
+    }
+    match reg {
+        0x7F40 | 0x7F41 | 0x7F42 => c.source = with_byte(c.source, reg - 0x7F40, v),
+        0x7F43 | 0x7F44 => c.length = with_byte(c.length, reg - 0x7F43, v),
+        0x7F45 | 0x7F46 => c.target = with_byte(c.target, reg - 0x7F45, v),
+        0x7F47 => {
+            c.target = with_byte(c.target, 2, v)
+            if !c.running { dma(mut c, rom) }
+        }
+        0x7F48 => {
+            c.page = v & 1
+            if !c.running { let _ = fill_cache(mut c, rom, c.start_bank) }
+        }
+        0x7F49 | 0x7F4A | 0x7F4B => c.base = with_byte(c.base, reg - 0x7F49, v),
+        0x7F4C => {
+            c.locked[0] = v & 1 != 0
+            c.locked[1] = v & 2 != 0
+        }
+        0x7F4D => c.start_bank = with_byte(c.start_bank, 0, v),
+        0x7F4E => c.start_bank = with_byte(c.start_bank, 1, v & 0x7F),
+        0x7F4F => {
+            c.start_pc = v
+            if !c.running {
+                c.running = true
+                c.pb = c.start_bank
+                c.pc = v
+            }
+        }
+        0x7F50 => {
+            c.wait_rom = v >> 4 & 7
+            c.wait_ram = v & 7
+        }
+        0x7F51 => {
+            c.irq_off = v & 1 != 0
+            if c.irq_off { c.irq = false }
+        }
+        0x7F52 => c.one_rom = v & 1 != 0,
+        0x7F53 => c.running = false,
+        0x7F5E => c.irq = false,
+        _ => {}
+    }
+}
+
+priv fn byte(v: u64, n: u64) -> u8 { (v >> n * 8).to_u8() }
+
+priv fn with_byte(old: u64, n: u64, v: u64) -> u64 { old & ~(0xFFu64 << n * 8) | v << n * 8 }
+
+// Bus of the chip
+
+/// Whether `at` is the chip's own window in the system banks.
+@inline
+priv fn is_window(at: u64) -> bool { at & 0x40E000 == 0x6000 }
+
+priv fn read_bus(c: Cx4, rom: [u8], at: u64) -> u64 {
+    if at & 0x408000 == 0x8000 {
+        return rom[((at >> 1 & 0x3F8000) | at & 0x7FFF) & (rom.len() - 1)].to_u64()
+    }
+    if is_window(at) && at & 0xFFF < RAM_BYTES { return c.ram[at & 0xFFF].to_u64() }
+    0
+}
+
+priv fn write_bus(mut c: Cx4, at: u64, v: u64) {
+    if is_window(at) && at & 0xFFF < RAM_BYTES { c.ram[at & 0xFFF] = v.to_u8() }
+}
+
+priv fn dma(mut c: Cx4, rom: [u8]) {
+    for i in 0..c.length {
+        let v = read_bus(c, rom, (c.source + i) & MASK)
+        write_bus(mut c, (c.target + i) & MASK, v)
+    }
+    c.stall += c.length * (1 + c.wait_rom)
+}
+
+/// Makes program bank `bank` the current cache page. False when both pages are locked to other banks.
+priv fn fill_cache(mut c: Cx4, rom: [u8], bank: u64) -> bool {
+    let at = (c.base + bank * 512) & MASK
+    if c.cached[c.page] == at { return true }
+    c.page = c.page ^ 1
+    if c.cached[c.page] == at { return true }
+    c.page = c.page ^ 1
+    if c.locked[c.page] { c.page = c.page ^ 1 }
+    if c.locked[c.page] { return false }
+    c.cached[c.page] = at
+    for i in 0..256u64 {
+        let lo = read_bus(c, rom, (at + i * 2) & MASK)
+        c.cache[c.page << 8 | i] = lo | read_bus(c, rom, (at + i * 2 + 1) & MASK) << 8
+    }
+    c.stall += 512 * (1 + c.wait_rom)
+    true
+}
+
+// Execution
+
+/// Runs the chip, which has a 20 MHz clock, for `master_clocks` of about 21 MHz.
+pub fn Cx4.run(mut c: Cx4, master_clocks: u64, rom: [u8]) {
+    c.clocks += master_clocks.to_i64() * 20
+    while c.clocks > 0 && c.busy() {
+        let cycles: u64 = 1
+        if c.stall > 0 {
+            let left = c.clocks.to_u64() / 21 + 1
+            cycles = if c.stall < left { c.stall } else { left }
+            c.stall -= cycles
+        } else {
+            cycles = step(mut c, rom)
+        }
+        tick(mut c, rom, cycles)
+        c.clocks -= cycles.to_i64() * 21
+    }
+    if !c.busy() { c.clocks = 0 }
+}
+
+/// Moves the bus access under way on by `cycles`.
+priv fn tick(mut c: Cx4, rom: [u8], cycles: u64) {
+    if c.pending == 0 { return }
+    if c.pending > cycles {
+        c.pending -= cycles
+        return
+    }
+    c.pending = 0
+    if c.pending_write {
+        write_bus(mut c, c.pending_at, c.mdr & 0xFF)
+    } else {
+        c.mdr = read_bus(c, rom, c.pending_at)
+    }
+}
+
+priv fn start_bus(mut c: Cx4, write: bool, wait: u64) {
+    c.pending = 1 + wait
+    c.pending_write = write
+    c.pending_at = c.mar
+}
+
+priv fn read_reg(mut c: Cx4, reg: u64) -> u64 {
+    if reg >= 0x60 { return c.r[reg & 15] }
+    if reg >= 0x50 { return FIXED[reg & 15] }
+    match reg {
+        0x00 => c.a,
+        0x01 => c.mul_hi,
+        0x02 => c.mul_lo,
+        0x03 => c.mdr,
+        0x08 => c.rom_buf,
+        0x0C => c.ram_buf,
+        0x13 => c.mar,
+        0x1C => c.dpr,
+        0x20 => c.pc,
+        0x28 => c.p,
+        0x2E => { start_bus(mut c, false, c.wait_rom); 0 }
+        0x2F => { start_bus(mut c, false, c.wait_ram); 0 }
+        _ => 0,
+    }
+}
+
+priv fn write_reg(mut c: Cx4, reg: u64, v: u64) {
+    if reg >= 0x60 {
+        c.r[reg & 15] = v
+        return
+    }
+    match reg {
+        0x00 => c.a = v,
+        0x01 => c.mul_hi = v,
+        0x02 => c.mul_lo = v,
+        0x03 => c.mdr = v,
+        0x08 => c.rom_buf = v,
+        0x0C => c.ram_buf = v,
+        0x13 => c.mar = v,
+        0x1C => c.dpr = v,
+        0x20 => c.pc = v & 0xFF,
+        0x28 => c.p = v & 0x7FFF,
+        0x2E => start_bus(mut c, true, c.wait_rom),
+        0x2F => start_bus(mut c, true, c.wait_ram),
+        _ => {}
+    }
+}
+
+priv fn signed(v: u64) -> i64 { (v ^ SIGN).to_i64() - 0x800000 }
+
+priv fn set_nz(mut c: Cx4, v: u64) -> u64 {
+    c.n = v & SIGN != 0
+    c.z = v == 0
+    v
+}
+
+priv fn add(mut c: Cx4, x: u64, y: u64) -> u64 {
+    let sum = x + y
+    c.c = sum > MASK
+    c.v = ~(x ^ y) & (x ^ sum) & SIGN != 0
+    set_nz(mut c, sum & MASK)
+}
+
+priv fn sub(mut c: Cx4, x: u64, y: u64) -> u64 {
+    let d = (x + 0x1000000 - y) & MASK
+    c.c = x >= y
+    c.v = (x ^ y) & (x ^ d) & SIGN != 0
+    set_nz(mut c, d)
+}
+
+/// Condition of a jump or call: always, zero, carry, negative, overflow.
+priv fn holds(c: Cx4, n: u64) -> bool {
+    match n {
+        0 => true,
+        1 => c.z,
+        2 => c.c,
+        3 => c.n,
+        _ => c.v,
+    }
+}
+
+priv fn jump(mut c: Cx4, op: u64) {
+    if op & 0x200 != 0 { c.pb = c.p }
+    c.pc = op & 0xFF
+}
+
+priv fn stop(mut c: Cx4) {
+    c.running = false
+    if !c.irq_off { c.irq = true }
+}
+
+/// Moves to the next instruction. Running off the first cache page goes on in the bank in P.
+priv fn next_pc(mut c: Cx4, rom: [u8]) {
+    c.pc = (c.pc + 1) & 0xFF
+    if c.pc != 0 { return }
+    if c.page == 1 || c.locked[1] {
+        stop(mut c)
+        return
+    }
+    c.page = 1
+    c.pb = c.p
+    if !fill_cache(mut c, rom, c.pb) { stop(mut c) }
+}
+
+/// Position in the data memory. The last quarter repeats the one before.
+priv fn ram_index(at: u64) -> u64 {
+    let i = at & 0xFFF
+    if i >= RAM_BYTES { i - 0x400 } else { i }
+}
+
+/// Runs one instruction and returns the cycles it took.
+priv fn step(mut c: Cx4, rom: [u8]) -> u64 {
+    if !fill_cache(mut c, rom, c.pb) {
+        stop(mut c)
+        return 1
+    }
+    // A cache fill takes its time first.
+    if c.stall > 0 { return 1 }
+    let op = c.cache[c.page << 8 | c.pc]
+    next_pc(mut c, rom)
+    if op >= 0x4800 {
+        compute(mut c, op)
+        return 1
+    }
+    let kind = op >> 10
+    match kind {
+        2 | 3 | 4 | 5 | 6 => if holds(c, kind - 2) {
+            jump(mut c, op)
+            return 3
+        },
+        // WAIT
+        7 => if c.pending > 1 { return c.pending },
+        // SKIP
+        9 => {
+            let flag = match op >> 8 & 3 { 0 => c.v, 1 => c.c, 2 => c.z, _ => c.n }
+            if flag == (op & 1 != 0) {
+                next_pc(mut c, rom)
+                return 2
+            }
+        }
+        10 | 11 | 12 | 13 | 14 => if holds(c, kind - 10) {
+            for i in 0..7u64 { c.stack[7 - i] = c.stack[6 - i] }
+            c.stack[0] = c.pb << 8 | c.pc
+            jump(mut c, op)
+            return 3
+        },
+        // RTS
+        15 => {
+            c.pb = c.stack[0] >> 8
+            c.pc = c.stack[0] & 0xFF
+            for i in 0..7u64 { c.stack[i] = c.stack[i + 1] }
+            c.stack[7] = 0
+            return 3
+        }
+        16 => c.mar = (c.mar + 1) & MASK,
+        _ => {}
+    }
+    1
+}
+
+/// Instructions from $4800, which work on registers and data memory. Bit 10 picks an immediate operand.
+priv fn compute(mut c: Cx4, op: u64) {
+    let kind = op >> 11
+    let sel = op >> 8 & 3
+    let immediate = op & 0x400 != 0
+    // These take no source operand, and reading one could start a bus access.
+    match kind {
+        11 => {
+            c.a = match sel {
+                1 => if c.a & 0x80 != 0 { c.a & 0xFF | 0xFFFF00 } else { c.a & 0xFF },
+                2 => if c.a & 0x8000 != 0 { c.a & 0xFFFF | 0xFF0000 } else { c.a & 0xFFFF },
+                _ => c.a,
+            }
+            set_nz(mut c, c.a)
+            return
+        }
+        13 | 29 => {
+            if sel == 3 { return }
+            let i = ram_index(if immediate { c.dpr + (op & 0xFF) } else { c.a })
+            if kind == 13 {
+                c.ram_buf = with_byte(c.ram_buf, sel, c.ram[i].to_u64())
+            } else {
+                c.ram[i] = byte(c.ram_buf, sel)
+            }
+            return
+        }
+        14 => {
+            c.rom_buf = c.table[if immediate { op & 0x3FF } else { c.a & 0x3FF }]
+            return
+        }
+        15 => {
+            if immediate { c.p = if sel & 1 != 0 { c.p & 0xFF | (op & 0x7F) << 8 } else { c.p & 0x7F00 | op & 0xFF } }
+            return
+        }
+        28 => {
+            if sel < 2 { write_reg(mut c, op & 0x7F, if sel == 0 { c.a } else { c.mdr }) }
+            return
+        }
+        30 => {
+            let old = c.a
+            c.a = c.r[op & 15]
+            c.r[op & 15] = old
+            return
+        }
+        31 => {
+            if immediate {
+                stop(mut c)
+            } else {
+                c.a = 0
+                c.p = 0
+                c.ram_buf = 0
+                c.dpr = 0
+            }
+            return
+        }
+        _ => {}
+    }
+
+    let y = if immediate { op & 0xFF } else { read_reg(mut c, op & 0x7F) }
+    let x = c.a << SHIFTS[sel] & MASK
+    // Shifts by more than the width do nothing.
+    let n = if y & 31 > 24 { 0 } else { y & 31 }
+    match kind {
+        9 => { let _ = sub(mut c, y, x) }
+        10 => { let _ = sub(mut c, x, y) }
+        12 => match sel {
+            0 => c.a = y,
+            1 => c.mdr = y,
+            2 => c.mar = y,
+            _ => c.p = y & 0x7FFF,
+        },
+        16 => c.a = add(mut c, x, y),
+        17 => c.a = sub(mut c, y, x),
+        18 => c.a = sub(mut c, x, y),
+        19 => {
+            let product = signed(c.a) * signed(y)
+            c.mul_lo = (product & 0xFFFFFF).to_u64()
+            c.mul_hi = (product >> 24 & 0xFFFFFF).to_u64()
+        }
+        20 => c.a = set_nz(mut c, ~(x ^ y) & MASK),
+        21 => c.a = set_nz(mut c, x ^ y),
+        22 => c.a = set_nz(mut c, x & y),
+        23 => c.a = set_nz(mut c, x | y),
+        24 => c.a = set_nz(mut c, c.a >> n),
+        25 => c.a = set_nz(mut c, (signed(c.a) >> n.to_i64() & 0xFFFFFF).to_u64()),
+        26 => c.a = set_nz(mut c, (c.a >> n | c.a << (24 - n)) & MASK),
+        27 => c.a = set_nz(mut c, c.a << n & MASK),
+        _ => {}
+    }
+}

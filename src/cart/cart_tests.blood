@@ -65,6 +65,14 @@ test "reads a battery-backed Super FX extended header" {
     assert h.ram_bytes == 65536
 }
 
+test "reads a Cx4 header" {
+    let rom = image(0x8000, 0x7FC0, 0x20)
+    rom[0x7FD6] = 0xF3
+    rom[0x7FBF] = 0x10
+    let h = parse(rom)?
+    assert h.chip == Chip.Cx4
+}
+
 test "flags other coprocessors as unsupported" {
     let rom = image(0x8000, 0x7FC0, 0x20)
     rom[0x7FD6] = 0x03
