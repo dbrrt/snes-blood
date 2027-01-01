@@ -54,3 +54,107 @@ test "a picture makes its share of samples" {
     let frames = m.sys.apu.samples.len() / 2
     assert frames > 31_800 && frames < 32_050
 }
+
+/// A 64 KiB Super FX game: launches a GSU program that plots a pixel, writes a word to FX RAM,
+/// and raises an IRQ on STOP. The CPU waits in WRAM, handles the IRQ, checks the $6000 mirror and
+/// linear $40:xxxx ROM view, and DMAs the plotted tile from $70:0000 into WRAM $1000.
+priv fn fx_game() -> Machine fails { snes.cart.CartError } {
+    let rom = Vec.filled<u8>(0x10000, 0)
+
+    // 65C816 reset handler at $00:8000:
+    put(mut rom, 0x0000, [
+        0x78,                         // SEI
+        0x18, 0xFB,                   // CLC; XCE (native mode, 8-bit A/X)
+        // Copy WRAM launch+wait routine ($0200): STA $301F; CLI; WAI; JMP $8060
+        0xA9, 0x8D, 0x8D, 0x00, 0x02, // STA $301F (8D 1F 30)
+        0xA9, 0x1F, 0x8D, 0x01, 0x02,
+        0xA9, 0x30, 0x8D, 0x02, 0x02,
+        0xA9, 0x58, 0x8D, 0x03, 0x02, // CLI
+        0xA9, 0xCB, 0x8D, 0x04, 0x02, // WAI
+        0xA9, 0x4C, 0x8D, 0x05, 0x02, // JMP $8060
+        0xA9, 0x60, 0x8D, 0x06, 0x02,
+        0xA9, 0x80, 0x8D, 0x07, 0x02,
+        // Configure GSU: CFGR=0 (IRQ enabled), SCBR=0, SCMR=$19 (RON|RAN|4bpp), PBR=0, R15=$8200
+        0x9C, 0x37, 0x30,             // STZ $3037 (CFGR)
+        0x9C, 0x38, 0x30,             // STZ $3038 (SCBR)
+        0xA9, 0x19, 0x8D, 0x3A, 0x30, // LDA #$19; STA $303A (SCMR)
+        0x9C, 0x34, 0x30,             // STZ $3034 (PBR)
+        0x9C, 0x1E, 0x30,             // STZ $301E (R15 lo = $00)
+        0xA9, 0x82,                   // LDA #$82 (R15 hi, written from WRAM!)
+        0x4C, 0x00, 0x02,             // JMP $0200 (start GSU and wait from WRAM)
+    ])
+
+    // Post-IRQ handler at $00:8060:
+    put(mut rom, 0x0060, [
+        // Read FX RAM marker via $00:6020 mirror -> store in WRAM $10
+        0xAD, 0x20, 0x60, 0x85, 0x10,
+        // Read linear HiROM byte at $40:8300 (file offset $8300) -> store in WRAM $11
+        0xAF, 0x00, 0x83, 0x40, 0x85, 0x11,
+        // DMA 32 bytes from $70:0000 to WRAM $1000 via $2180
+        0xA9, 0x80, 0x8D, 0x01, 0x43, 0x9C, 0x00, 0x43,
+        0x9C, 0x02, 0x43, 0x9C, 0x03, 0x43, 0xA9, 0x70, 0x8D, 0x04, 0x43,
+        0xA9, 0x20, 0x8D, 0x05, 0x43, 0x9C, 0x06, 0x43,
+        0x9C, 0x81, 0x21, 0xA9, 0x10, 0x8D, 0x82, 0x21, 0x9C, 0x83, 0x21,
+        0xA9, 0x01, 0x8D, 0x0B, 0x42,
+        0x80, 0xFE,                   // BRA -2 (done)
+    ])
+
+    // Native IRQ handler at $00:80C0: read $3031 (clears GSU IRQ), store in $12, RTI.
+    put(mut rom, 0x00C0, [
+        0xAD, 0x31, 0x30,             // LDA $3031
+        0x85, 0x12,                   // STA $12
+        0x40,                         // RTI
+    ])
+
+    // GSU program at $00:8200 (file offset $0200):
+    // Plot color 5 at (0, 0), flush via RPIX, store $42 at FX RAM $0020, then STOP.
+    put(mut rom, 0x0200, [
+        0xA0, 0x05,                   // IBT R0, #5
+        0x4E,                         // COLOR = 5
+        0xA1, 0x00,                   // IBT R1, #0
+        0xA2, 0x00,                   // IBT R2, #0
+        0x4C,                         // PLOT (0, 0)
+        0x3D, 0x4C,                   // ALT1; RPIX (flushes pixel cache to $70:0000)
+        0xA3, 0x42,                   // IBT R3, #$42
+        0x3E, 0xF3, 0x20, 0x00,       // ALT2; SM ($0020), R3
+        0x00, 0x01,                   // STOP; NOP
+    ])
+
+    // Marker byte in second 32 KiB bank (file offset $8300 -> linear $40:8300).
+    rom[0x8300] = 0x77
+
+    // Starwing-style Super FX LoROM header ($7FD5=$20, $7FD6=$13, $7FD8=0, $7FDA=1).
+    put(mut rom, 0x7FD5, [0x20, 0x13, 0x06, 0x00, 0x01, 0x01])
+    // Native IRQ vector ($7FEE) -> $80C0, Emulation Reset vector ($7FFC) -> $8000.
+    put(mut rom, 0x7FEE, [0xC0, 0x80])
+    put(mut rom, 0x7FFC, [0x00, 0x80])
+
+    Machine.new(rom, snes.cart.parse(rom)?)
+}
+
+test "Super FX runs, raises IRQ, mirrors RAM and DMAs plotted tiles" {
+    let m = fx_game()?
+    assert m.sys.has_gsu
+    m.run_frame()
+    assert !m.sys.gsu.g
+    assert m.sys.ram[0x12] & 0x80 != 0 // GSU IRQ flag was observed and cleared by IRQ handler
+    assert m.sys.ram[0x10] == 0x42     // FX RAM mirrored at $00:6020
+    assert m.sys.ram[0x11] == 0x77     // Linear HiROM read at $40:8300
+    // Plotted 4bpp pixel color 5 (0b0101) at (0, 0) DMA'd from $70:0000 to WRAM $1000:
+    assert m.sys.ram[0x1000] == 0x80
+    assert m.sys.ram[0x1001] == 0x00
+    assert m.sys.ram[0x1010] == 0x80
+    assert m.sys.ram[0x1011] == 0x00
+}
+
+test "Super FX returns fixed interrupt vectors while GSU owns ROM" {
+    let m = fx_game()?
+    m.sys.gsu.write_io(0x303A, 0x18) // RON | RAN
+    m.sys.gsu.g = true
+    assert peek(m.sys, 0x00FFEA) == 0x08
+    assert peek(m.sys, 0x00FFEB) == 0x01
+    assert peek(m.sys, 0x00FFEE) == 0x0C
+    assert peek(m.sys, 0x00FFEF) == 0x01
+    assert peek(m.sys, 0x00FFE4) == 0x04
+    assert peek(m.sys, 0x00FFE5) == 0x01
+}

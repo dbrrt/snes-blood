@@ -18,7 +18,7 @@ pub fn load(path: str) -> Option<Game> needs { std.sys.Fs, std.sys.Stdio } fails
         snes.cart.CartError.NoHeader => { std.sys.Stdio.write_out("$path: no game header found\n")?; return .None }
     }
     std.sys.Stdio.write_out("${header.title}: ${header.mapping}, ${rom.len() / 1024} KiB\n")?
-    if header.chipset & 0x0F >= 3 {
+    if header.chip == snes.cart.Chip.Other {
         std.sys.Stdio.write_out("This game uses an extra chip that is not emulated. It may not run.\n")?
     }
     .Some(Game {

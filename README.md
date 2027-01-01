@@ -48,13 +48,14 @@ just run path/to/game.sfc --frames 600 --shot picture.ppm --sound sound.wav --ho
 | `src/cpu` | 65C816 |
 | `src/ppu` | Pictures |
 | `src/apu` | SPC700 and sound chip |
+| `src/gsu` | Super FX (MARIO / GSU) coprocessor |
 | `src/machine` | Memory map, DMA, interrupts and timing |
 | `src/host` | Window, keys and live sound |
 | `src/cli` | The two programs |
 
 ## Limits
 
-- Games with an extra chip (SuperFX, SA-1, DSP-1 and others) are not supported.
+- Games with extra chips other than Super FX (SA-1, DSP-1 and others) are not supported.
 - The second controller works in the machine but has no keys.
 - There is no reset key, save state or fast forward.
 - Live sound uses OpenAL, set up for macOS only.

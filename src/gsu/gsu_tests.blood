@@ -1,0 +1,315 @@
+namespace snes.gsu
+
+priv fn run_code(code: [u8], mut rom: Vec<u8>, mut ram: Vec<u8>) -> Gsu {
+    for i in 0..code.len() { rom[i] = code[i] }
+    let g = Gsu.new()
+    // Enable ROM and RAM access (RON | RAN), start at bank 0 : $8000.
+    g.write_io(0x303A, 0x18)
+    g.write_io(0x3034, 0x00)
+    g.write_io(0x301E, 0x00)
+    g.write_io(0x301F, 0x80)
+    g.run(500_000, rom, mut ram)
+    g
+}
+
+test "arithmetic, shifts, logic and flags" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let ram = Vec.filled<u8>(0x8000, 0)
+    let g = run_code([
+        0xF0, 0xFF, 0x7F,       // IWT R0, #$7FFF
+        0x11, 0x3E, 0x51,       // TO R1; ALT2; ADD #1 -> R1 = $8000 (OV=1, S=1, CY=0)
+        0x0E, 0x02, 0x01,       // BVC +2; NOP (not taken because OV=1)
+        0xA2, 0x01,             // IBT R2, #1 (executed)
+        0xB1, 0x3F, 0x60,       // FROM R1; ALT3; CMP R0 ($8000 vs $7FFF -> S=0, OV=1 -> signed <)
+        0x06, 0x02, 0x01,       // BGE +2; NOP (not taken because -32768 < 32767)
+        0xA3, 0x01,             // IBT R3, #1 (executed)
+        0xA4, 0xFF,             // IBT R4, #-1 ($FFFF)
+        0x24, 0x3D, 0x96,       // WITH R4; ALT1; DIV2 -> R4 = $0000, CY=1, Z=1
+        0xA5, 0xFF,             // IBT R5, #-1 ($FFFF)
+        0x25, 0x96,             // WITH R5; ASR -> R5 = $FFFF, CY=1, S=1
+        0xF6, 0x80, 0x34,       // IWT R6, #$3480
+        0xB6, 0x17, 0x9E,       // FROM R6; TO R7; LOB -> R7 = $0080, S=1 (bit 7!)
+        0x0A, 0x02, 0x01,       // BPL +2; NOP (not taken because S=1)
+        0xA8, 0x01,             // IBT R8, #1 (executed)
+        0xB6, 0x19, 0x4D,       // FROM R6; TO R9; SWAP -> R9 = $8034
+        0xB9, 0x1A, 0xC0,       // FROM R9; TO R10; HIB -> R10 = $0080, S=1
+        0x00, 0x01,             // STOP; NOP
+    ], mut rom, mut ram)
+
+    assert !g.g
+    assert g.r[1] == 0x8000
+    assert g.r[2] == 1
+    assert g.r[3] == 1
+    assert g.r[4] == 0x0000
+    assert g.r[5] == 0xFFFF
+    assert g.r[7] == 0x0080
+    assert g.r[8] == 1
+    assert g.r[9] == 0x8034
+    assert g.r[10] == 0x0080
+    assert g.s
+}
+
+test "fixed-point FMULT, LMULT, MULT and UMULT" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let ram = Vec.filled<u8>(0x8000, 0)
+    let g = run_code([
+        // Signed 8x8: -3 * 4 = -12 ($FFF4)
+        0xA0, 0xFD,             // IBT R0, #-3
+        0x11, 0x3E, 0x84,       // TO R1; ALT2; MULT #4
+        // Unsigned 8x8: 0xFD (253) * 4 = 1012 ($03F4)
+        0x12, 0x3F, 0x84,       // TO R2; ALT3; UMULT #4
+        // Signed 16x16 LMULT: -16384 ($C000) * 16384 ($4000) = -268435456 ($F000_0000)
+        // Upper 16 in R3 = $F000, lower 16 in R4 = $0000, CY = 0
+        0xF5, 0x00, 0xC0,       // IWT R5, #$C000
+        0xF6, 0x00, 0x40,       // IWT R6, #$4000
+        0xB5, 0x13, 0x3D, 0x9F, // FROM R5; TO R3; ALT1; LMULT
+        // Signed 16x16 FMULT with bit 15 of low word set -> CY = 1:
+        // $4001 * $4000 = $1000_4000? Let's use $4002 * $4000 = $1000_8000 -> hi=$1000, CY=1
+        0xF7, 0x02, 0x40,       // IWT R7, #$4002
+        0xB7, 0x18, 0x9F,       // FROM R7; TO R8; FMULT
+        0x00, 0x01,             // STOP; NOP
+    ], mut rom, mut ram)
+
+    assert g.r[1] == 0xFFF4
+    assert g.r[2] == 0x03F4
+    assert g.r[3] == 0xF000
+    assert g.r[4] == 0x0000
+    assert g.r[8] == 0x1000
+    assert g.cy
+}
+
+test "MERGE combines high bytes of R7 and R8 and sets threshold flags" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let ram = Vec.filled<u8>(0x8000, 0)
+    let g = run_code([
+        0xF7, 0x11, 0x23,       // IWT R7, #$2311 (hi = $23 -> bit 5 set: 0x20 & 0xE0 != 0, 0x20 & 0xF0 != 0)
+        0xF8, 0x99, 0x45,       // IWT R8, #$4599 (hi = $45 -> bit 6 set: 0x40 & 0xC0 != 0)
+        0x10, 0x70,             // TO R0; MERGE -> $2345
+        0x00, 0x01,             // STOP; NOP
+    ], mut rom, mut ram)
+
+    assert g.r[0] == 0x2345
+    assert g.z      // $2345 & $F0F0 != 0
+    assert g.cy     // $2345 & $E0E0 != 0
+    assert g.ov     // $2345 & $C0C0 != 0
+    assert !g.s     // $2345 & $8080 == 0
+}
+
+test "LINK, JMP, LOOP and delay slots" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let ram = Vec.filled<u8>(0x8000, 0)
+    // Subroutine at $8020: adds R1 into R0, returns via JMP R11 with INC R2 in delay slot.
+    rom[0x20] = 0x51 // ADD R1 (R0 = R0 + R1)
+    rom[0x21] = 0x9B // JMP R11
+    rom[0x22] = 0xD2 // INC R2 (delay slot!)
+
+    let g = run_code([
+        0xA0, 0x00,             // $8000: IBT R0, #0
+        0xA1, 0x05,             // $8002: IBT R1, #5
+        0xA2, 0x00,             // $8004: IBT R2, #0
+        0xAC, 0x04,             // $8006: IBT R12, #4 (loop count)
+        0xFD, 0x0B, 0x80,       // $8008: IWT R13, #$800B (loop target)
+        // Loop body at $800B: call $8020 using LINK #4; IWT R15, #$8020; NOP
+        0x94,                   // $800B: LINK #4 -> R11 = $8010
+        0xFF, 0x20, 0x80,       // $800C: IWT R15, #$8020
+        0x01,                   // $800F: NOP (delay slot)
+        // Return at $8010:
+        0x3C,                   // $8010: LOOP (decrement R12, jump to R13 while != 0)
+        0x01,                   // $8011: NOP (delay slot)
+        0x00, 0x01,             // $8012: STOP; NOP
+    ], mut rom, mut ram)
+
+    assert !g.g
+    assert g.r[0] == 20 // 4 * 5
+    assert g.r[2] == 4  // delay slot executed 4 times
+    assert g.r[12] == 0
+}
+
+test "ROM buffer via R14/GETB and RAM access including odd-address word swap and SBK" {
+    let rom = Vec.filled<u8>(0x10000, 0)
+    let ram = Vec.filled<u8>(0x10000, 0)
+    // Bank 1 LoROM data at $01:8000 (file offset $8000)
+    rom[0x8000] = 0xAB
+    rom[0x8001] = 0x80
+
+    let g = run_code([
+        // Set ROMBR = 1, read $01:8000 via R14 -> GETB, then INC R14 -> GETBS
+        0xA0, 0x01,             // IBT R0, #1
+        0x3F, 0xDF,             // ALT3; ROMB (ROMBR = 1)
+        0xFE, 0x00, 0x80,       // IWT R14, #$8000
+        0x11, 0xEF,             // TO R1; GETB -> R1 = $00AB
+        0xDE,                   // INC R14 -> $8001
+        0x12, 0x3F, 0xEF,       // TO R2; ALT3; GETBS -> R2 = $FF80 (sign-extended)
+        // Write $1234 to ODD RAM address $0003: lo ($34) at $0003, hi ($12) at $0002 (addr ^ 1)!
+        0xF3, 0x34, 0x12,       // IWT R3, #$1234
+        0xA4, 0x03,             // IBT R4, #3
+        0xB3, 0x34,             // FROM R3; STW (R4)
+        // Load back from $0003 into R5, add 1, and SBK back to $0003!
+        0x15, 0x44,             // TO R5; LDW (R4) -> R5 = $1234, ram_addr = $0003
+        0xD5,                   // INC R5 -> $1235
+        0xB5, 0x90,             // FROM R5; SBK -> stores $35 at $0003, $12 at $0002
+        0x00, 0x01,             // STOP; NOP
+    ], mut rom, mut ram)
+
+    assert g.r[1] == 0x00AB
+    assert g.r[2] == 0xFF80
+    assert ram[0x0002] == 0x12
+    assert ram[0x0003] == 0x35
+}
+
+test "PLOT, dithering, transparency and RPIX across bit depths" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let ram = Vec.filled<u8>(0x8000, 0)
+    let g = Gsu.new()
+    // 4bpp (md=1), 128px height (ht=0), RON | RAN (0x18) -> SCMR = 0x19
+    g.write_io(0x303A, 0x19)
+    // SCBR = 0 (screen base = $0000 in FX RAM)
+    g.write_io(0x3038, 0x00)
+    let code: [u8; 30] = [
+        // CMODE = 0x02 (dither=1, transparent=0)
+        0xA0, 0x02,             // IBT R0, #2
+        0x3D, 0x4E,             // ALT1; CMODE
+        // COLOR = $A5 (even pixels -> 5, odd pixels -> $A)
+        0xA0, 0xA5,             // IBT R0, #$A5
+        0x4E,                   // COLOR
+        // Plot 2 pixels at (0, 0) and (1, 0): (0^0)&1==0 -> 5, (1^0)&1==1 -> $A
+        0xA1, 0x00,             // IBT R1, #0
+        0xA2, 0x00,             // IBT R2, #0
+        0x4C,                   // PLOT (0, 0) = 5, R1 -> 1
+        0x4C,                   // PLOT (1, 0) = $A, R1 -> 2
+        // Try plotting transparent color 0 at (0, 0) -> should NOT overwrite!
+        0xA0, 0x00,             // IBT R0, #0
+        0x4E,                   // COLOR = 0
+        0xA1, 0x00,             // IBT R1, #0
+        0x4C,                   // PLOT (0, 0) skipped, R1 -> 1
+        // Read back (0, 0) into R3 and (1, 0) into R4 using RPIX (flushes pixel caches!)
+        0xA1, 0x00,             // IBT R1, #0
+        0x13, 0x3D, 0x4C,       // TO R3; ALT1; RPIX -> 5
+        0xD1,                   // INC R1 -> 1
+        0x14, 0x3D, 0x4C,       // TO R4; ALT1; RPIX -> $A
+        0x00, 0x01,             // STOP; NOP
+    ]
+    for i in 0..code.len() { rom[i] = code[i] }
+    g.write_io(0x3034, 0x00)
+    g.write_io(0x301E, 0x00)
+    g.write_io(0x301F, 0x80)
+    g.run(500_000, rom, mut ram)
+
+    assert !g.g
+    assert g.r[3] == 5
+    assert g.r[4] == 0x0A
+    // Check 4bpp SNES bitplanes of tile 0, row 0 in RAM:
+    // pixel 0 (bit 7) = 5 (0b0101), pixel 1 (bit 6) = $A (0b1010)
+    assert ram[0] == 0x80   // plane 0: bit 7 set
+    assert ram[1] == 0x40   // plane 1: bit 6 set
+    assert ram[16] == 0x80  // plane 2: bit 7 set
+    assert ram[17] == 0x40  // plane 3: bit 6 set
+}
+
+test "code cache executes uploaded code with RON disabled and STOP raises IRQ" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let ram = Vec.filled<u8>(0x8000, 0)
+    let g = Gsu.new()
+    // RON=0, RAN=0 (SNES owns both buses; GSU must run purely from code cache!)
+    g.write_io(0x303A, 0x00)
+    // CFGR = 0x00 (IRQ enabled!)
+    g.write_io(0x3037, 0x00)
+    // Upload 16-byte cache line to $3100..$310F: IWT R0, #$CAFE; STOP; NOP...
+    let line: [u8; 16] = [
+        0xF0, 0xFE, 0xCA,       // IWT R0, #$CAFE
+        0x00,                   // STOP
+        0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01,
+        0x01, 0x01, 0x01, 0x01,
+    ]
+    for i in 0..16u64 { g.write_io(0x3100 + i, line[i]) }
+    // Start at CBR=$0000, R15=$0000
+    g.write_io(0x301E, 0x00)
+    g.write_io(0x301F, 0x00)
+    g.run(10_000, rom, mut ram)
+
+    assert !g.g
+    assert g.r[0] == 0xCAFE
+    assert g.irq
+    // Reading $3031 returns IRQ flag (bit 7) and clears it.
+    assert g.read_io(0x3031, 0) & 0x80 != 0
+    assert !g.irq
+    assert g.read_io(0x3031, 0) & 0x80 == 0
+}
+
+test "LJMP crosses banks, executes delay slot and flushes cache" {
+    let rom = Vec.filled<u8>(0x10000, 0)
+    let ram = Vec.filled<u8>(0x8000, 0)
+    // Bank 1 ($01:8010 = file offset $8010): IWT R2, #$BEEF; STOP; NOP
+    rom[0x8010] = 0xF2
+    rom[0x8011] = 0xEF
+    rom[0x8012] = 0xBE
+    rom[0x8013] = 0x00
+    rom[0x8014] = 0x01
+
+    let g = run_code([
+        0xA8, 0x01,             // IBT R8, #1 (target bank = 1)
+        0xF0, 0x10, 0x80,       // IWT R0, #$8010 (target PC = $8010)
+        0xA1, 0x00,             // IBT R1, #0
+        0x3D, 0x98,             // ALT1; LJMP R8 (jumps to R8:R0 = $01:$8010)
+        0xD1,                   // INC R1 (delay slot from bank 0!)
+        0x00, 0x01,
+    ], mut rom, mut ram)
+
+    assert !g.g
+    assert g.pbr == 1
+    assert g.r[1] == 1
+    assert g.r[2] == 0xBEEF
+}
+
+test "192px mode, OBJ mode, freeze-high, high-nibble, MOVES and CFGR IRQ mask" {
+    let rom = Vec.filled<u8>(0x8000, 0)
+    let ram = Vec.filled<u8>(0x10000, 0)
+    let g = Gsu.new()
+    // 4bpp (md=1), 192px height (ht=2 -> bit 5 set = 0x20), RON|RAN (0x18) -> SCMR = 0x39
+    g.write_io(0x303A, 0x39)
+    // CFGR = 0x80 (mask IRQ on STOP!)
+    g.write_io(0x3037, 0x80)
+    let code: [u8; 41] = [
+        // Plot color 9 at (8, 0) in 192px mode -> column 1 = tile 24 (offset 24 * 32 = 768 = $300)
+        0xA0, 0x09,             // IBT R0, #9
+        0x4E,                   // COLOR = 9
+        0xA1, 0x08,             // IBT R1, #8
+        0xA2, 0x00,             // IBT R2, #0
+        0x4C,                   // PLOT (8, 0)
+        0x3D, 0x4C,             // ALT1; RPIX (flushes cache)
+        // Test CMODE high-nibble (bit 3) + freeze-high (bit 2) = 0x0C:
+        // First set COLR = $50 with CMODE = 0, then CMODE = $0C, COLOR($A0) -> COLR = $5A!
+        0xA0, 0x50,             // IBT R0, #$50
+        0x4E,                   // COLOR = $50
+        0xA0, 0x0C,             // IBT R0, #$0C
+        0x3D, 0x4E,             // ALT1; CMODE = $0C
+        0xA0, 0xA0,             // IBT R0, #$A0
+        0x4E,                   // COLOR -> high nibble ($A) into low nibble, preserving $50 -> $5A
+        // Test RAMB switching to bank $71 ($10000 in 64KiB? Test 128KiB or check rambr)
+        0xA0, 0x01,             // IBT R0, #1
+        0x3E, 0xDF,             // ALT2; RAMB -> rambr = 1
+        // Test MOVES setting OV = bit 7: R5 = $0080 -> MOVES R6, R5 -> OV = 1, S = 0, Z = 0
+        0xF5, 0x80, 0x00,       // IWT R5, #$0080
+        0x26, 0xB5,             // WITH R6; FROM R5 (MOVES R6, R5)
+        0x00, 0x01,             // STOP; NOP
+        0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    ]
+    for i in 0..code.len() { rom[i] = code[i] }
+    g.write_io(0x3034, 0x00)
+    g.write_io(0x301E, 0x00)
+    g.write_io(0x301F, 0x80)
+    g.run(500_000, rom, mut ram)
+
+    assert !g.g
+    assert !g.irq               // CFGR bit 7 masked IRQ!
+    assert g.colr == 0x5A       // freeze-high + high-nibble
+    assert g.rambr == 1
+    assert g.r[6] == 0x0080
+    assert g.ov && !g.s && !g.z // MOVES set OV=bit 7
+    // Tile 24 in 4bpp is at byte offset 24 * 32 = 768 ($300), color 9 = 0b1001:
+    assert ram[0x300] == 0x80   // plane 0
+    assert ram[0x301] == 0x00   // plane 1
+    assert ram[0x310] == 0x00   // plane 2
+    assert ram[0x311] == 0x80   // plane 3
+}

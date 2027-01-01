@@ -5,6 +5,9 @@ namespace snes.cart
 pub enum Mapping { LoRom, HiRom, ExHiRom }
 
 @derive(Copy, Eq, Show)
+pub enum Chip { None, SuperFx, Other }
+
+@derive(Copy, Eq, Show)
 pub enum CartError { TooSmall, NoHeader }
 
 pub struct Header {
@@ -12,7 +15,9 @@ pub struct Header {
     pub mapping: Mapping,
     pub fast: bool,
     pub chipset: u8,
+    pub chip: Chip,
     pub ram_bytes: u64,
+    pub fx_ram_bytes: u64,
     pub pal: bool,
     pub checksum: u16,
     pub complement: u16,
@@ -38,14 +43,44 @@ pub fn parse(rom: [u8]) -> Header fails { CartError } {
     }
     if best == 0 { fail .NoHeader }
     let at = header_at(mapping)
+    let chipset = rom[at + 0x16]
+    let is_superfx = chipset == 0x13 || chipset == 0x14 || chipset == 0x15 || chipset == 0x1A
+    let chip = if is_superfx {
+        Chip.SuperFx
+    } else if chipset & 0x0F >= 3 {
+        Chip.Other
+    } else {
+        Chip.None
+    }
     let ram = rom[at + 0x18].to_u64()
+    let fx_ram = if is_superfx {
+        let ex_ram = if rom[at + 0x1A] == 0x33 && at >= 3 { rom[at - 3].to_u64() } else { 0 }
+        if ex_ram >= 1 && ex_ram <= 7 {
+            1024u64 << ex_ram
+        } else if ram >= 1 && ram <= 7 {
+            1024u64 << ram
+        } else {
+            0x8000
+        }
+    } else {
+        0
+    }
+    let ram_bytes = if is_superfx {
+        if chipset == 0x15 || chipset == 0x1A { fx_ram } else { 0 }
+    } else if ram == 0 || ram > 9 {
+        0
+    } else {
+        1024u64 << ram
+    }
     let country = rom[at + 0x19]
     Header {
         title: title(rom[at..at + 21]),
         mapping,
         fast: rom[at + 0x15] & 0x10 != 0,
-        chipset: rom[at + 0x16],
-        ram_bytes: if ram == 0 || ram > 9 { 0 } else { 1024u64 << ram },
+        chipset,
+        chip,
+        ram_bytes,
+        fx_ram_bytes: fx_ram,
         pal: country >= 2 && country <= 12,
         checksum: word(rom, at + 0x1E),
         complement: word(rom, at + 0x1C),

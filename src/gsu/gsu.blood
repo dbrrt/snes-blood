@@ -1,0 +1,925 @@
+/// Super FX (MARIO / GSU) coprocessor: RISC core, 512-byte code cache, ROM/RAM buffers and pixel plotter.
+namespace snes.gsu
+
+@derive(Copy)
+priv struct PixelCache {
+    x: u64 = 0,
+    y: u64 = 0,
+    valid: u64 = 0,
+    data: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 0],
+}
+
+pub struct Gsu {
+    /// General-purpose 16-bit registers R0..R15. R14 addresses ROM, R15 is the program counter.
+    pub r: [u64; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+
+    // Status and prefix flags (SFR).
+    pub z: bool = false,
+    pub cy: bool = false,
+    pub s: bool = false,
+    pub ov: bool = false,
+    pub g: bool = false,
+    pub alt1: bool = false,
+    pub alt2: bool = false,
+    pub b: bool = false,
+    /// Interrupt output to the SNES IRQ line. Set by STOP when CFGR bit 7 is 0, cleared on $3031 read.
+    pub irq: bool = false,
+
+    pub sreg: u64 = 0,
+    pub dreg: u64 = 0,
+
+    pub pbr: u64 = 0,
+    pub rombr: u64 = 0,
+    pub rambr: u64 = 0,
+    pub cbr: u64 = 0,
+    pub scbr: u64 = 0,
+    pub scmr: u64 = 0,
+    pub cfgr: u64 = 0,
+    pub clsr: u64 = 0,
+    pub bramr: u64 = 0,
+
+    pub colr: u64 = 0,
+    pub por: u64 = 0,
+
+    /// Next opcode byte in the 1-byte instruction pipeline.
+    priv pipeline: u64 = 0x01,
+    /// Last byte fetched by R14 from ROM, and remaining cycles until the fetch finishes.
+    priv rom_buf: u64 = 0,
+    priv rom_clocks: u64 = 0,
+    /// Last RAM address loaded by LDB/LDW/LM/LMS, used by SBK.
+    priv ram_addr: u64 = 0,
+
+    /// 512-byte code cache (32 lines of 16 bytes).
+    priv cache: Vec<u8>,
+    priv cache_valid: [bool; 32] = [
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+        false, false, false, false, false, false, false, false,
+    ],
+
+    priv primary: PixelCache = PixelCache {},
+    priv secondary: PixelCache = PixelCache {},
+
+    /// Master clocks owed to the GSU.
+    priv clocks: i64 = 0,
+    /// Cycles consumed by the instruction currently executing.
+    priv step_cycles: u64 = 0,
+}
+
+pub fn Gsu.new() -> Gsu {
+    Gsu { cache: Vec.filled<u8>(512, 0) }
+}
+
+/// Whether the GSU currently owns Game Pak ROM (locking out SNES ROM reads).
+@inline
+pub fn Gsu.rom_locked(g: Gsu) -> bool { g.g && g.scmr & 0x10 != 0 }
+
+/// Whether the GSU currently owns Game Pak RAM (locking out SNES RAM access).
+@inline
+pub fn Gsu.ram_locked(g: Gsu) -> bool { g.g && g.scmr & 0x08 != 0 }
+
+/// Master clocks per GSU cycle: 2 at 10.74 MHz, 1 at 21.47 MHz.
+@inline
+priv fn divider(g: Gsu) -> i64 { if g.clsr & 1 != 0 { 1 } else { 2 } }
+
+/// GSU cycles for one uncached ROM or RAM byte access.
+@inline
+priv fn mem_cycles(g: Gsu) -> u64 { if g.clsr & 1 != 0 { 5 } else { 3 } }
+
+priv fn invalidate_cache(mut g: Gsu) {
+    for i in 0..32u64 { g.cache_valid[i] = false }
+}
+
+priv fn clear_prefixes(mut g: Gsu) {
+    g.alt1 = false
+    g.alt2 = false
+    g.b = false
+    g.sreg = 0
+    g.dreg = 0
+}
+
+// SNES-side I/O registers ($3000-$32FF)
+
+pub fn Gsu.read_io(mut g: Gsu, at: u64, open_bus: u8) -> u8 {
+    if at >= 0x3100 && at < 0x3300 {
+        return if !g.g { g.cache[at - 0x3100] } else { open_bus }
+    }
+    if at >= 0x3000 && at < 0x3020 {
+        let reg = (at - 0x3000) >> 1
+        return if at & 1 == 0 { g.r[reg].to_u8() } else { (g.r[reg] >> 8).to_u8() }
+    }
+    match at {
+        0x3030 => {
+            let v: u64 = (if g.z { 0x02 } else { 0 })
+                | (if g.cy { 0x04 } else { 0 })
+                | (if g.s { 0x08 } else { 0 })
+                | (if g.ov { 0x10 } else { 0 })
+                | (if g.g { 0x20 } else { 0 })
+                | (if g.rom_clocks > 0 { 0x40 } else { 0 })
+            v.to_u8()
+        }
+        0x3031 => {
+            let v: u64 = (if g.alt1 { 0x01 } else { 0 })
+                | (if g.alt2 { 0x02 } else { 0 })
+                | (if g.b { 0x10 } else { 0 })
+                | (if g.irq { 0x80 } else { 0 })
+            g.irq = false
+            v.to_u8()
+        }
+        0x3034 => g.pbr.to_u8(),
+        0x3036 => g.rombr.to_u8(),
+        0x303B => 0x04,
+        0x303C => g.rambr.to_u8(),
+        0x303E => (g.cbr & 0xF0).to_u8(),
+        0x303F => (g.cbr >> 8).to_u8(),
+        _ => open_bus,
+    }
+}
+
+pub fn Gsu.write_io(mut g: Gsu, at: u64, value: u8) {
+    let v = value.to_u64()
+    if at >= 0x3100 && at < 0x3300 {
+        if !g.g {
+            let off = at - 0x3100
+            g.cache[off] = value
+            if off & 15 == 15 { g.cache_valid[off >> 4] = true }
+        }
+        return
+    }
+    if at >= 0x3000 && at < 0x3020 {
+        if !g.g {
+            let reg = (at - 0x3000) >> 1
+            if at & 1 == 0 {
+                g.r[reg] = (g.r[reg] & 0xFF00) | v
+            } else {
+                g.r[reg] = (g.r[reg] & 0x00FF) | (v << 8)
+                if reg == 15 {
+                    g.g = true
+                    g.clocks = 0
+                }
+            }
+        }
+        return
+    }
+    match at {
+        0x3030 => {
+            let was_g = g.g
+            g.z = v & 0x02 != 0
+            g.cy = v & 0x04 != 0
+            g.s = v & 0x08 != 0
+            g.ov = v & 0x10 != 0
+            g.g = v & 0x20 != 0
+            if was_g && !g.g {
+                g.cbr = 0
+                g.pipeline = 0x01
+                invalidate_cache(mut g)
+            } else if !was_g && g.g {
+                g.clocks = 0
+            }
+        }
+        0x3033 => g.bramr = v & 1,
+        0x3034 => g.pbr = v & 0x7F,
+        0x3037 => g.cfgr = v,
+        0x3038 => g.scbr = v,
+        0x3039 => g.clsr = v & 1,
+        0x303A => g.scmr = v,
+        _ => {}
+    }
+}
+
+// Bus helpers (GSU side)
+
+@inline
+priv fn read_rom(rom: [u8], bank: u64, addr: u64) -> u64 {
+    if rom.len() == 0 { return 0xFF }
+    let mask = rom.len() - 1
+    if bank <= 0x3F {
+        rom[(((bank & 0x3F) << 15) | (addr & 0x7FFF)) & mask].to_u64()
+    } else if bank <= 0x5F {
+        rom[(((bank & 0x1F) << 16) | (addr & 0xFFFF)) & mask].to_u64()
+    } else {
+        0xFF
+    }
+}
+
+@inline
+priv fn read_ram_bank(ram: Vec<u8>, bank: u64, addr: u64) -> u64 {
+    if ram.len() == 0 { return 0xFF }
+    ram[(((bank & 1) << 16) | (addr & 0xFFFF)) & (ram.len() - 1)].to_u64()
+}
+
+@inline
+priv fn write_ram_bank(mut ram: Vec<u8>, bank: u64, addr: u64, v: u64) {
+    if ram.len() == 0 { return }
+    ram[(((bank & 1) << 16) | (addr & 0xFFFF)) & (ram.len() - 1)] = v.to_u8()
+}
+
+priv fn bus_read(rom: [u8], ram: Vec<u8>, bank: u64, addr: u64) -> u64 {
+    if bank <= 0x5F {
+        read_rom(rom, bank, addr)
+    } else if bank == 0x70 || bank == 0x71 {
+        read_ram_bank(ram, bank & 1, addr)
+    } else {
+        0xFF
+    }
+}
+
+@overflow(wrap)
+priv fn pipe(mut g: Gsu, rom: [u8], ram: Vec<u8>) -> u64 {
+    let pc = g.r[15]
+    g.r[15] = (pc + 1) & 0xFFFF
+    let off = (pc - g.cbr) & 0xFFFF
+    if off < 512 {
+        let line = off >> 4
+        if !g.cache_valid[line] {
+            let base = (g.cbr + (line << 4)) & 0xFFFF
+            let mc = mem_cycles(g)
+            for i in 0..16u64 {
+                g.cache[(line << 4) + i] = bus_read(rom, ram, g.pbr, (base + i) & 0xFFFF).to_u8()
+            }
+            g.cache_valid[line] = true
+            g.step_cycles += 16 * mc
+        } else {
+            g.step_cycles += 1
+        }
+        return g.cache[off].to_u64()
+    }
+    g.step_cycles += mem_cycles(g)
+    bus_read(rom, ram, g.pbr, pc)
+}
+
+priv fn read_ram(mut g: Gsu, ram: Vec<u8>, addr: u64) -> u64 {
+    g.step_cycles += mem_cycles(g)
+    read_ram_bank(ram, g.rambr, addr)
+}
+
+priv fn write_ram(mut g: Gsu, mut ram: Vec<u8>, addr: u64, v: u64) {
+    g.step_cycles += mem_cycles(g)
+    write_ram_bank(mut ram, g.rambr, addr, v)
+}
+
+priv fn wait_rom_buffer(mut g: Gsu) {
+    if g.rom_clocks > 0 {
+        g.step_cycles += g.rom_clocks
+        g.rom_clocks = 0
+    }
+}
+
+// Signed helpers
+
+@inline
+priv fn sext8(v: u64) -> u64 {
+    if v & 0x80 != 0 { (v & 0xFF) | 0xFF00 } else { v & 0xFF }
+}
+
+@inline
+priv fn s8(v: u64) -> i64 {
+    ((v & 0xFF).to_i64() ^ 0x80) - 0x80
+}
+
+@inline
+priv fn s16(v: u64) -> i64 {
+    ((v & 0xFFFF).to_i64() ^ 0x8000) - 0x8000
+}
+
+// Pixel cache and PLOT / RPIX
+
+/// Character (tile) index in the framebuffer for pixel strip `(x, y)` where `x` is 8-pixel aligned.
+priv fn tile_index(g: Gsu, x: u64, y: u64) -> u64 {
+    let ht = if g.por & 0x10 != 0 {
+        3
+    } else {
+        ((g.scmr >> 4) & 2) | ((g.scmr >> 2) & 1)
+    }
+    let x8 = x & 0xF8
+    match ht {
+        0 => (x8 << 1) + (y >> 3),
+        1 => (x8 << 1) + (x8 >> 1) + (y >> 3),
+        2 => (x8 << 1) + x8 + (y >> 3),
+        _ => ((y & 0x80) << 2) + ((x & 0x80) << 1) + ((y & 0x78) << 1) + ((x & 0x78) >> 3),
+    }
+}
+
+/// Number of bitplanes (2, 4 or 8) for the current colour depth.
+priv fn bpp(g: Gsu) -> u64 {
+    match g.scmr & 3 {
+        0 => 2,
+        3 => 8,
+        _ => 4,
+    }
+}
+
+/// Shift converting tile index to byte offset: 4 (16B/tile), 5 (32B/tile) or 6 (64B/tile).
+priv fn tile_shift(g: Gsu) -> u64 {
+    match g.scmr & 3 {
+        0 => 4,
+        3 => 6,
+        _ => 5,
+    }
+}
+
+priv fn flush_pixel_cache(mut g: Gsu, mut ram: Vec<u8>, c: PixelCache) {
+    if c.valid == 0 || ram.len() == 0 { return }
+    let cn = tile_index(g, c.x, c.y)
+    let planes = bpp(g)
+    let base = ((g.scbr << 10) + (cn << tile_shift(g)) + ((c.y & 7) << 1)) & 0x1FFFF
+    let mask = ram.len() - 1
+    let full = c.valid == 0xFF
+    let mc = mem_cycles(g)
+    for p in 0..planes {
+        let at = (base + ((p & 6) << 3) + (p & 1)) & 0x1FFFF & mask
+        let b: u64 = if full { 0 } else { ram[at].to_u64() }
+        for i in 0..8u64 {
+            if (c.valid >> i) & 1 != 0 {
+                let bit = 1u64 << (7 - i)
+                if (c.data[i].to_u64() >> p) & 1 != 0 {
+                    b = b | bit
+                } else {
+                    b = b & ~bit
+                }
+            }
+        }
+        ram[at] = b.to_u8()
+        g.step_cycles += mc
+    }
+}
+
+priv fn plot_pixel(mut g: Gsu, mut ram: Vec<u8>) {
+    let px = g.r[1] & 0xFF
+    let py = g.r[2] & 0xFF
+    g.r[1] = (g.r[1] + 1) & 0xFFFF
+
+    let md = g.scmr & 3
+    let color = g.colr
+    if g.por & 0x02 != 0 && md != 3 {
+        if (px ^ py) & 1 != 0 {
+            color = (color >> 4) & 0x0F
+        } else {
+            color = color & 0x0F
+        }
+    }
+    // Transparency check when POR bit 0 is 0.
+    if g.por & 0x01 == 0 {
+        let tmask: u64 = match md {
+            0 => 0x03,
+            3 => if g.por & 0x04 != 0 { 0x0F } else { 0xFF },
+            _ => 0x0F,
+        }
+        if color & tmask == 0 { return }
+    }
+
+    let sx = px & 0xF8
+    let bit = px & 7
+    if g.primary.valid != 0 && (g.primary.x != sx || g.primary.y != py) {
+        flush_pixel_cache(mut g, mut ram, g.secondary)
+        g.secondary = g.primary
+        g.primary = PixelCache { x: sx, y: py }
+    } else if g.primary.valid == 0 {
+        g.primary.x = sx
+        g.primary.y = py
+    }
+    g.primary.data[bit] = color.to_u8()
+    g.primary.valid = g.primary.valid | (1u64 << bit)
+    if g.primary.valid == 0xFF {
+        flush_pixel_cache(mut g, mut ram, g.secondary)
+        g.secondary = g.primary
+        g.primary = PixelCache {}
+    }
+}
+
+priv fn read_pixel(mut g: Gsu, mut ram: Vec<u8>) -> u64 {
+    flush_pixel_cache(mut g, mut ram, g.secondary)
+    g.secondary = PixelCache {}
+    flush_pixel_cache(mut g, mut ram, g.primary)
+    g.primary = PixelCache {}
+    if ram.len() == 0 { return 0 }
+
+    let px = g.r[1] & 0xFF
+    let py = g.r[2] & 0xFF
+    let cn = tile_index(g, px & 0xF8, py)
+    let planes = bpp(g)
+    let base = ((g.scbr << 10) + (cn << tile_shift(g)) + ((py & 7) << 1)) & 0x1FFFF
+    let mask = ram.len() - 1
+    let shift = 7 - (px & 7)
+    let val: u64 = 0
+    let mc = mem_cycles(g)
+    for p in 0..planes {
+        let at = (base + ((p & 6) << 3) + (p & 1)) & 0x1FFFF & mask
+        let bit = (ram[at].to_u64() >> shift) & 1
+        val = val | (bit << p)
+        g.step_cycles += mc
+    }
+    val
+}
+
+priv fn set_color(mut g: Gsu, src: u64) {
+    let c = if g.por & 0x08 != 0 { (src >> 4) & 0x0F } else { src & 0xFF }
+    if g.por & 0x04 != 0 {
+        g.colr = (g.colr & 0xF0) | (c & 0x0F)
+    } else {
+        g.colr = c
+    }
+}
+
+// Execution
+
+priv fn needs_ram(g: Gsu) -> bool {
+    let op = g.pipeline
+    if (op >= 0x30 && op <= 0x3B) || (op >= 0x40 && op <= 0x4B) || op == 0x90 { return true }
+    if op == 0x4C { return g.alt1 || g.secondary.valid != 0 }
+    if (op >= 0xA0 && op <= 0xAF) || op >= 0xF0 { return g.alt1 || g.alt2 }
+    false
+}
+
+/// Runs the GSU for `master_clocks` master clocks while `G` is set.
+pub fn Gsu.run(mut g: Gsu, master_clocks: u64, rom: [u8], mut ram: Vec<u8>) {
+    if !g.g { return }
+    g.clocks += master_clocks.to_i64()
+    while g.g && g.clocks > 0 {
+        // Stall when the SNES owns the RAM bus and this instruction accesses RAM.
+        if g.scmr & 0x08 == 0 && needs_ram(g) {
+            g.clocks = 0
+            return
+        }
+        // If the next fetch is outside the cache and the SNES owns that bus, stall until released.
+        if g.pipeline != 0x00 {
+            let off = (g.r[15] + 0x10000 - g.cbr) & 0xFFFF
+            let in_cache = off < 512 && g.cache_valid[off >> 4]
+            if !in_cache {
+                if g.pbr <= 0x5F && g.scmr & 0x10 == 0 {
+                    g.clocks = 0
+                    return
+                }
+                if (g.pbr == 0x70 || g.pbr == 0x71) && g.scmr & 0x08 == 0 {
+                    g.clocks = 0
+                    return
+                }
+            }
+        }
+        let cycles = g.step(rom, mut ram)
+        g.clocks -= cycles.to_i64() * divider(g)
+    }
+    if !g.g { g.clocks = 0 }
+}
+
+/// Runs one instruction and returns the GSU cycles it took.
+@overflow(wrap)
+pub fn Gsu.step(mut g: Gsu, rom: [u8], mut ram: Vec<u8>) -> u64 {
+    g.step_cycles = 0
+    let op = g.pipeline
+    let n = op & 0x0F
+    let alt = (if g.alt2 { 2u64 } else { 0 }) | (if g.alt1 { 1u64 } else { 0 })
+    let rs = g.r[g.sreg]
+    let dreg = g.dreg
+
+    let r15_pending = false
+    let r15_next: u64 = 0
+    let fetched = false
+    let keep_prefix = false
+    let wrote_reg: u64 = 16
+    let wrote_val: u64 = 0
+
+    match op {
+        // 0x00: STOP
+        0x00 => {
+            if g.cfgr & 0x80 == 0 { g.irq = true }
+            g.g = false
+            g.pipeline = 0x01
+            g.cbr = 0
+            invalidate_cache(mut g)
+            fetched = true
+            g.step_cycles += 1
+        }
+        // 0x01: NOP
+        0x01 => {}
+        // 0x02: CACHE
+        0x02 => {
+            let base = g.r[15] & 0xFFF0
+            if g.cbr != base {
+                g.cbr = base
+                invalidate_cache(mut g)
+            }
+        }
+        // 0x03: LSR
+        0x03 => {
+            g.cy = rs & 1 != 0
+            let res = rs >> 1
+            g.z = res == 0
+            g.s = false
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x04: ROL
+        0x04 => {
+            let c: u64 = if g.cy { 1 } else { 0 }
+            g.cy = rs & 0x8000 != 0
+            let res = ((rs << 1) | c) & 0xFFFF
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x05..0x0F: Branches (with 1-instruction delay slot)
+        0x05 | 0x06 | 0x07 | 0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F => {
+            let e = sext8(pipe(mut g, rom, ram))
+            let target = (g.r[15] + e) & 0xFFFF
+            let take = match op {
+                0x05 => true,
+                0x06 => g.s == g.ov,
+                0x07 => g.s != g.ov,
+                0x08 => !g.z,
+                0x09 => g.z,
+                0x0A => !g.s,
+                0x0B => g.s,
+                0x0C => !g.cy,
+                0x0D => g.cy,
+                0x0E => !g.ov,
+                _ => g.ov,
+            }
+            g.pipeline = pipe(mut g, rom, ram)
+            if take { g.r[15] = target }
+            fetched = true
+        }
+        // 0x10..0x1F: TO Rn / MOVE Rn, Rs
+        0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17 |
+        0x18 | 0x19 | 0x1A | 0x1B | 0x1C | 0x1D | 0x1E | 0x1F => {
+            if !g.b {
+                g.dreg = n
+                keep_prefix = true
+            } else {
+                wrote_reg = n
+                wrote_val = rs
+            }
+        }
+        // 0x20..0x2F: WITH Rn
+        0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 |
+        0x28 | 0x29 | 0x2A | 0x2B | 0x2C | 0x2D | 0x2E | 0x2F => {
+            g.sreg = n
+            g.dreg = n
+            g.b = true
+            keep_prefix = true
+        }
+        // 0x30..0x3B: STW (Rm) / STB (Rm)
+        0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 |
+        0x36 | 0x37 | 0x38 | 0x39 | 0x3A | 0x3B => {
+            let addr = g.r[n]
+            write_ram(mut g, mut ram, addr, rs & 0xFF)
+            if !g.alt1 {
+                write_ram(mut g, mut ram, addr ^ 1, (rs >> 8) & 0xFF)
+            }
+        }
+        // 0x3C: LOOP
+        0x3C => {
+            let cnt = (g.r[12] - 1) & 0xFFFF
+            g.r[12] = cnt
+            g.z = cnt == 0
+            g.s = cnt & 0x8000 != 0
+            g.pipeline = pipe(mut g, rom, ram)
+            if !g.z { g.r[15] = g.r[13] }
+            fetched = true
+        }
+        // 0x3D..0x3F: ALT1, ALT2, ALT3
+        0x3D => { g.alt1 = true; keep_prefix = true }
+        0x3E => { g.alt2 = true; keep_prefix = true }
+        0x3F => { g.alt1 = true; g.alt2 = true; keep_prefix = true }
+        // 0x40..0x4B: LDW (Rm) / LDB (Rm)
+        0x40 | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 |
+        0x46 | 0x47 | 0x48 | 0x49 | 0x4A | 0x4B => {
+            let addr = g.r[n]
+            g.ram_addr = addr
+            let lo = read_ram(mut g, ram, addr)
+            let val = if g.alt1 { lo } else { lo | (read_ram(mut g, ram, addr ^ 1) << 8) }
+            wrote_reg = dreg
+            wrote_val = val
+        }
+        // 0x4C: PLOT / RPIX
+        0x4C => {
+            if !g.alt1 {
+                plot_pixel(mut g, mut ram)
+            } else {
+                let val = read_pixel(mut g, mut ram)
+                g.z = val == 0
+                g.s = val & 0x80 != 0
+                wrote_reg = dreg
+                wrote_val = val
+            }
+        }
+        // 0x4D: SWAP
+        0x4D => {
+            let res = ((rs >> 8) | (rs << 8)) & 0xFFFF
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x4E: COLOR / CMODE
+        0x4E => {
+            if !g.alt1 {
+                set_color(mut g, rs)
+            } else {
+                g.por = rs & 0x1F
+            }
+        }
+        // 0x4F: NOT
+        0x4F => {
+            let res = ~rs & 0xFFFF
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x50..0x5F: ADD / ADC / ADD# / ADC#
+        0x50 | 0x51 | 0x52 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 |
+        0x58 | 0x59 | 0x5A | 0x5B | 0x5C | 0x5D | 0x5E | 0x5F => {
+            let b = if g.alt2 { n } else { g.r[n] }
+            let c: u64 = if g.alt1 && g.cy { 1 } else { 0 }
+            let sum = rs + b + c
+            let res = sum & 0xFFFF
+            g.cy = sum > 0xFFFF
+            g.ov = (~(rs ^ b) & (rs ^ res)) & 0x8000 != 0
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x60..0x6F: SUB / SBC / SUB# / CMP
+        0x60 | 0x61 | 0x62 | 0x63 | 0x64 | 0x65 | 0x66 | 0x67 |
+        0x68 | 0x69 | 0x6A | 0x6B | 0x6C | 0x6D | 0x6E | 0x6F => {
+            let b = if alt == 2 { n } else { g.r[n] }
+            let borrow: u64 = if alt == 1 && !g.cy { 1 } else { 0 }
+            let diff = rs.to_i64() - b.to_i64() - borrow.to_i64()
+            let res = (diff & 0xFFFF).to_u64()
+            g.cy = diff >= 0
+            g.ov = ((rs ^ b) & (rs ^ res)) & 0x8000 != 0
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            if alt != 3 {
+                wrote_reg = dreg
+                wrote_val = res
+            }
+        }
+        // 0x70: MERGE
+        0x70 => {
+            let res = (g.r[7] & 0xFF00) | (g.r[8] >> 8)
+            g.z = res & 0xF0F0 != 0
+            g.cy = res & 0xE0E0 != 0
+            g.s = res & 0x8080 != 0
+            g.ov = res & 0xC0C0 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x71..0x7F: AND / BIC / AND# / BIC#
+        0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x76 | 0x77 |
+        0x78 | 0x79 | 0x7A | 0x7B | 0x7C | 0x7D | 0x7E | 0x7F => {
+            let b = if g.alt2 { n } else { g.r[n] }
+            let res = (if g.alt1 { rs & ~b } else { rs & b }) & 0xFFFF
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x80..0x8F: MULT / UMULT / MULT# / UMULT#
+        0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x86 | 0x87 |
+        0x88 | 0x89 | 0x8A | 0x8B | 0x8C | 0x8D | 0x8E | 0x8F => {
+            let b = if g.alt2 { n } else { g.r[n] }
+            let res = if g.alt1 {
+                ((rs & 0xFF) * (b & 0xFF)) & 0xFFFF
+            } else {
+                ((s8(rs) * s8(b)) & 0xFFFF).to_u64()
+            }
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            g.step_cycles += if g.cfgr & 0x20 != 0 { 0 } else { 1 }
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x90: SBK
+        0x90 => {
+            write_ram(mut g, mut ram, g.ram_addr, rs & 0xFF)
+            write_ram(mut g, mut ram, g.ram_addr ^ 1, (rs >> 8) & 0xFF)
+        }
+        // 0x91..0x94: LINK #1..#4
+        0x91 | 0x92 | 0x93 | 0x94 => {
+            g.r[11] = (g.r[15] + n) & 0xFFFF
+        }
+        // 0x95: SEX
+        0x95 => {
+            let res = sext8(rs)
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x96: ASR / DIV2
+        0x96 => {
+            g.cy = rs & 1 != 0
+            let res = if g.alt1 && rs == 0xFFFF { 0 } else { (rs >> 1) | (rs & 0x8000) }
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x97: ROR
+        0x97 => {
+            let c: u64 = if g.cy { 0x8000 } else { 0 }
+            g.cy = rs & 1 != 0
+            let res = (rs >> 1) | c
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x98..0x9D: JMP Rn / LJMP Rn
+        0x98 | 0x99 | 0x9A | 0x9B | 0x9C | 0x9D => {
+            if !g.alt1 {
+                let target = g.r[n]
+                g.pipeline = pipe(mut g, rom, ram)
+                g.r[15] = target
+            } else {
+                let new_pbr = g.r[n] & 0x7F
+                let target = rs
+                g.pipeline = pipe(mut g, rom, ram)
+                g.pbr = new_pbr
+                g.r[15] = target
+                g.cbr = target & 0xFFF0
+                invalidate_cache(mut g)
+            }
+            fetched = true
+        }
+        // 0x9E: LOB
+        0x9E => {
+            let res = rs & 0xFF
+            g.z = res == 0
+            g.s = res & 0x80 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0x9F: FMULT / LMULT
+        0x9F => {
+            let uprod = ((s16(rs) * s16(g.r[6])) & 0xFFFFFFFF).to_u64()
+            let res = (uprod >> 16) & 0xFFFF
+            if g.alt1 { g.r[4] = uprod & 0xFFFF }
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            g.cy = uprod & 0x8000 != 0
+            g.step_cycles += if g.cfgr & 0x20 != 0 { 3 } else { 7 }
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0xA0..0xAF: IBT / LMS / SMS
+        0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0xA6 | 0xA7 |
+        0xA8 | 0xA9 | 0xAA | 0xAB | 0xAC | 0xAD | 0xAE | 0xAF => {
+            let imm = pipe(mut g, rom, ram)
+            match alt {
+                0 => {
+                    wrote_reg = n
+                    wrote_val = sext8(imm)
+                }
+                1 => {
+                    let addr = imm << 1
+                    g.ram_addr = addr
+                    let lo = read_ram(mut g, ram, addr)
+                    let hi = read_ram(mut g, ram, addr + 1)
+                    wrote_reg = n
+                    wrote_val = lo | (hi << 8)
+                }
+                _ => {
+                    let addr = imm << 1
+                    let v = g.r[n]
+                    write_ram(mut g, mut ram, addr, v & 0xFF)
+                    write_ram(mut g, mut ram, addr + 1, (v >> 8) & 0xFF)
+                }
+            }
+        }
+        // 0xB0..0xBF: FROM Rn / MOVES Rd, Rn
+        0xB0 | 0xB1 | 0xB2 | 0xB3 | 0xB4 | 0xB5 | 0xB6 | 0xB7 |
+        0xB8 | 0xB9 | 0xBA | 0xBB | 0xBC | 0xBD | 0xBE | 0xBF => {
+            if !g.b {
+                g.sreg = n
+                keep_prefix = true
+            } else {
+                let val = g.r[n]
+                g.z = val == 0
+                g.s = val & 0x8000 != 0
+                g.ov = val & 0x80 != 0
+                wrote_reg = dreg
+                wrote_val = val
+            }
+        }
+        // 0xC0: HIB
+        0xC0 => {
+            let res = (rs >> 8) & 0xFF
+            g.z = res == 0
+            g.s = res & 0x80 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0xC1..0xCF: OR / XOR / OR# / XOR#
+        0xC1 | 0xC2 | 0xC3 | 0xC4 | 0xC5 | 0xC6 | 0xC7 |
+        0xC8 | 0xC9 | 0xCA | 0xCB | 0xCC | 0xCD | 0xCE | 0xCF => {
+            let b = if g.alt2 { n } else { g.r[n] }
+            let res = (if g.alt1 { rs ^ b } else { rs | b }) & 0xFFFF
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0xD0..0xDE: INC Rn
+        0xD0 | 0xD1 | 0xD2 | 0xD3 | 0xD4 | 0xD5 | 0xD6 | 0xD7 |
+        0xD8 | 0xD9 | 0xDA | 0xDB | 0xDC | 0xDD | 0xDE => {
+            let res = (g.r[n] + 1) & 0xFFFF
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = n
+            wrote_val = res
+        }
+        // 0xDF: GETC / RAMB / ROMB
+        0xDF => {
+            match alt {
+                2 => g.rambr = rs & 1,
+                3 => {
+                    wait_rom_buffer(mut g)
+                    g.rombr = rs & 0x7F
+                }
+                _ => {
+                    wait_rom_buffer(mut g)
+                    set_color(mut g, g.rom_buf)
+                }
+            }
+        }
+        // 0xE0..0xEE: DEC Rn
+        0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 | 0xE6 | 0xE7 |
+        0xE8 | 0xE9 | 0xEA | 0xEB | 0xEC | 0xED | 0xEE => {
+            let res = (g.r[n] - 1) & 0xFFFF
+            g.z = res == 0
+            g.s = res & 0x8000 != 0
+            wrote_reg = n
+            wrote_val = res
+        }
+        // 0xEF: GETB / GETBH / GETBL / GETBS
+        0xEF => {
+            wait_rom_buffer(mut g)
+            let b = g.rom_buf & 0xFF
+            let res = match alt {
+                0 => b,
+                1 => (b << 8) | (rs & 0x00FF),
+                2 => (rs & 0xFF00) | b,
+                _ => sext8(b),
+            }
+            wrote_reg = dreg
+            wrote_val = res
+        }
+        // 0xF0..0xFF: IWT / LM / SM
+        _ => {
+            let lo = pipe(mut g, rom, ram)
+            let hi = pipe(mut g, rom, ram)
+            let word = lo | (hi << 8)
+            match alt {
+                0 => {
+                    wrote_reg = n
+                    wrote_val = word
+                }
+                1 => {
+                    g.ram_addr = word
+                    let vlo = read_ram(mut g, ram, word)
+                    let vhi = read_ram(mut g, ram, word ^ 1)
+                    wrote_reg = n
+                    wrote_val = vlo | (vhi << 8)
+                }
+                _ => {
+                    let v = g.r[n]
+                    write_ram(mut g, mut ram, word, v & 0xFF)
+                    write_ram(mut g, mut ram, word ^ 1, (v >> 8) & 0xFF)
+                }
+            }
+        }
+    }
+
+    // Apply register write; writing R15 takes effect after the delay slot fetch, writing R14 triggers a ROM fetch.
+    let started_rom_read = false
+    if wrote_reg < 15 {
+        g.r[wrote_reg] = wrote_val & 0xFFFF
+        if wrote_reg == 14 {
+            g.rom_buf = read_rom(rom, g.rombr, g.r[14])
+            g.rom_clocks = mem_cycles(g)
+            started_rom_read = true
+        }
+    } else if wrote_reg == 15 {
+        r15_pending = true
+        r15_next = wrote_val & 0xFFFF
+    }
+
+    if !keep_prefix { clear_prefixes(mut g) }
+
+    if !fetched {
+        g.pipeline = pipe(mut g, rom, ram)
+        if r15_pending { g.r[15] = r15_next }
+    }
+
+    let cycles = if g.step_cycles > 0 { g.step_cycles } else { 1 }
+    if !started_rom_read && g.rom_clocks > 0 {
+        if g.rom_clocks > cycles { g.rom_clocks -= cycles } else { g.rom_clocks = 0 }
+    }
+    cycles
+}

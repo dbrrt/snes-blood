@@ -9,6 +9,12 @@ priv const REFRESH: u64 = 538
 priv const HBLANK: u64 = 1104
 priv const NEVER: u64 = 1u64 << 40
 
+/// Fixed interrupt vectors returned by the Super FX when the SNES reads ROM while GSU owns it.
+priv const FX_VECTORS: [u8; 16] = [
+    0x00, 0x01, 0x00, 0x01, 0x04, 0x01, 0x00, 0x01,
+    0x00, 0x01, 0x08, 0x01, 0x00, 0x01, 0x0C, 0x01,
+]
+
 // Controller buttons, as bits of `System.pads`.
 pub const B: u64 = 0x8000
 pub const Y: u64 = 0x4000
@@ -44,6 +50,8 @@ priv struct Channel {
 pub struct System {
     pub ppu: snes.ppu.Ppu,
     pub apu: snes.apu.Apu,
+    pub gsu: snes.gsu.Gsu,
+    pub has_gsu: bool,
     pub ram: Vec<u8>,
     /// Battery-backed or plain cartridge memory. Empty when there is none.
     pub save: Vec<u8>,
@@ -55,6 +63,8 @@ pub struct System {
     pub rate: i64,
 
     priv rom: Vec<u8>,
+    priv fx_ram: Vec<u8>,
+    priv fx_battery: bool,
     priv mapping: snes.cart.Mapping,
     /// Clocks for ROM in banks $80 and up.
     priv rom_speed: u64 = 8,
@@ -68,6 +78,7 @@ pub struct System {
     priv event: u64 = REFRESH,
     priv irq_at: u64 = NEVER,
     priv apu_clocks: u64 = 0,
+    priv gsu_clocks: u64 = 0,
 
     priv nmitimen: u64 = 0,
     priv nmi_flag: bool = false,
@@ -126,13 +137,24 @@ pub fn Machine.new(rom: [u8], header: snes.cart.Header) -> Machine {
     for i in 0..size { image[i] = rom[mirror(i, rom.len())] }
     let ppu = snes.ppu.Ppu.new()
     ppu.pal = header.pal
+    let has_gsu = header.chip == snes.cart.Chip.SuperFx
+    let fx_battery = has_gsu && header.ram_bytes > 0
+    let fx_ram = if has_gsu && !fx_battery {
+        Vec.filled<u8>(header.fx_ram_bytes, 0)
+    } else {
+        Vec.new<u8>()
+    }
     let sys = System {
         ppu,
         apu: snes.apu.Apu.new(),
+        gsu: snes.gsu.Gsu.new(),
+        has_gsu,
         ram: Vec.filled<u8>(0x20000, 0x55),
-        save: Vec.filled<u8>(header.ram_bytes, 0xFF),
+        save: Vec.filled<u8>(header.ram_bytes, if fx_battery { 0 } else { 0xFF }),
         rate: if header.pal { 21_281_370 } else { 21_477_272 },
         rom: image,
+        fx_ram,
+        fx_battery,
         mapping: header.mapping,
         total_lines: if header.pal { 312 } else { 262 },
     }
@@ -147,7 +169,7 @@ pub fn Machine.step(mut m: Machine) {
         m.sys.nmi_edge = false
         m.cpu.nmi = true
     }
-    m.cpu.irq = m.sys.timeup
+    m.cpu.irq = m.sys.timeup || (m.sys.has_gsu && m.sys.gsu.irq)
     m.cpu.step(mut m.sys)
 }
 
@@ -166,8 +188,10 @@ priv fn advance(mut s: System, clocks: u64) {
     let old = s.h
     s.h += clocks
     s.apu_clocks += clocks
+    if s.has_gsu && s.gsu.g { s.gsu_clocks += clocks }
     if s.irq_at <= s.h && s.irq_at > old { s.timeup = true }
     while s.h >= s.event { run_event(mut s) }
+    if s.has_gsu && s.gsu_clocks >= 64 { sync_gsu(mut s) }
 }
 
 priv fn run_event(mut s: System) {
@@ -175,6 +199,7 @@ priv fn run_event(mut s: System) {
         s.event = HBLANK
         s.h += 40
         s.apu_clocks += 40
+        if s.has_gsu && s.gsu.g { s.gsu_clocks += 40 }
         if s.irq_at <= s.h && s.irq_at > s.h - 40 { s.timeup = true }
     } else if s.event == HBLANK {
         s.event = LINE
@@ -192,6 +217,7 @@ priv fn run_event(mut s: System) {
 
 priv fn next_line(mut s: System) {
     sync_apu(mut s)
+    if s.has_gsu { sync_gsu(mut s) }
     s.v += 1
     if s.v == s.total_lines {
         s.v = 0
@@ -233,6 +259,17 @@ priv fn sync_apu(mut s: System) {
     s.apu_clocks = 0
 }
 
+priv fn sync_gsu(mut s: System) {
+    let clocks = s.gsu_clocks
+    s.gsu_clocks = 0
+    if clocks == 0 || !s.gsu.g { return }
+    if s.fx_battery {
+        s.gsu.run(clocks, s.rom, mut s.save)
+    } else {
+        s.gsu.run(clocks, s.rom, mut s.fx_ram)
+    }
+}
+
 // Memory map
 
 /// Clocks that one access to `at` takes.
@@ -270,8 +307,79 @@ priv fn save_index(s: System, at: u64) -> u64 {
     i & (s.save.len() - 1)
 }
 
+/// Reads memory on a Super FX cartridge: dual LoROM/HiROM mapping, Game Pak RAM and bus lockouts.
+priv fn peek_fx(s: System, at: u64) -> u8 {
+    let bank = at >> 16
+    let page = at & 0xFFFF
+    if bank == 0x7E || bank == 0x7F { return s.ram[at & 0x1FFFF] }
+    if bank & 0x40 == 0 && page < 0x8000 {
+        if page < 0x2000 { return s.ram[page] }
+        if page < 0x6000 { return s.bus }
+        // $00-$3F / $80-$BF : $6000-$7FFF mirrors the first 8 KiB of Game Pak RAM.
+        if s.gsu.ram_locked() { return s.bus }
+        let idx = page & 0x1FFF
+        return if s.fx_battery {
+            if s.save.len() == 0 { s.bus } else { s.save[idx & (s.save.len() - 1)] }
+        } else {
+            if s.fx_ram.len() == 0 { s.bus } else { s.fx_ram[idx & (s.fx_ram.len() - 1)] }
+        }
+    }
+    let lo_bank = bank & 0x7F
+    if lo_bank == 0x70 || lo_bank == 0x71 {
+        if s.gsu.ram_locked() { return s.bus }
+        let idx = ((lo_bank & 1) << 16) | page
+        return if s.fx_battery {
+            if s.save.len() == 0 { s.bus } else { s.save[idx & (s.save.len() - 1)] }
+        } else {
+            if s.fx_ram.len() == 0 { s.bus } else { s.fx_ram[idx & (s.fx_ram.len() - 1)] }
+        }
+    }
+    // ROM in banks $00-$3F/$80-$BF ($8000-$FFFF LoROM) and $40-$5F/$C0-$DF ($0000-$FFFF HiROM).
+    if lo_bank < 0x40 {
+        if s.gsu.rom_locked() { return FX_VECTORS[at & 15] }
+        return s.rom[(((lo_bank & 0x3F) << 15) | (page & 0x7FFF)) & (s.rom.len() - 1)]
+    }
+    if lo_bank < 0x60 {
+        if s.gsu.rom_locked() { return FX_VECTORS[at & 15] }
+        return s.rom[(((lo_bank & 0x1F) << 16) | page) & (s.rom.len() - 1)]
+    }
+    s.bus
+}
+
+priv fn poke_fx(mut s: System, at: u64, v: u8) {
+    let bank = at >> 16
+    let page = at & 0xFFFF
+    if bank == 0x7E || bank == 0x7F {
+        s.ram[at & 0x1FFFF] = v
+        return
+    }
+    if bank & 0x40 == 0 && page < 0x8000 {
+        if page < 0x2000 {
+            s.ram[page] = v
+        } else if page >= 0x6000 && !s.gsu.ram_locked() {
+            let idx = page & 0x1FFF
+            if s.fx_battery {
+                if s.save.len() > 0 { s.save[idx & (s.save.len() - 1)] = v }
+            } else {
+                if s.fx_ram.len() > 0 { s.fx_ram[idx & (s.fx_ram.len() - 1)] = v }
+            }
+        }
+        return
+    }
+    let lo_bank = bank & 0x7F
+    if (lo_bank == 0x70 || lo_bank == 0x71) && !s.gsu.ram_locked() {
+        let idx = ((lo_bank & 1) << 16) | page
+        if s.fx_battery {
+            if s.save.len() > 0 { s.save[idx & (s.save.len() - 1)] = v }
+        } else {
+            if s.fx_ram.len() > 0 { s.fx_ram[idx & (s.fx_ram.len() - 1)] = v }
+        }
+    }
+}
+
 /// Reads memory without registers and without taking time. DMA uses it for its memory side.
 priv fn peek(s: System, at: u64) -> u8 {
+    if s.has_gsu { return peek_fx(s, at) }
     let bank = at >> 16
     let page = at & 0xFFFF
     if bank == 0x7E || bank == 0x7F { return s.ram[at & 0x1FFFF] }
@@ -289,6 +397,10 @@ priv fn peek(s: System, at: u64) -> u8 {
 }
 
 priv fn poke(mut s: System, at: u64, v: u8) {
+    if s.has_gsu {
+        poke_fx(mut s, at, v)
+        return
+    }
     let bank = at >> 16
     if bank == 0x7E || bank == 0x7F {
         s.ram[at & 0x1FFFF] = v
@@ -376,6 +488,10 @@ priv fn next_button(mut s: System, pad: u64) -> u8 {
 
 priv fn read_register(mut s: System, at: u64) -> u8 {
     if at >= 0x2100 && at < 0x2200 { return read_port(mut s, at & 0xFF) }
+    if s.has_gsu && at >= 0x3000 && at < 0x3300 {
+        sync_gsu(mut s)
+        return s.gsu.read_io(at, s.bus)
+    }
     if at >= 0x4300 && at < 0x4380 { return read_channel(s, at >> 4 & 7, at & 15) }
     match at {
         0x4016 => s.bus & 0xFC | next_button(mut s, 0),
@@ -414,6 +530,11 @@ priv fn read_register(mut s: System, at: u64) -> u8 {
 priv fn write_register(mut s: System, at: u64, value: u8) {
     if at >= 0x2100 && at < 0x2200 {
         write_port(mut s, at & 0xFF, value)
+        return
+    }
+    if s.has_gsu && at >= 0x3000 && at < 0x3300 {
+        sync_gsu(mut s)
+        s.gsu.write_io(at, value)
         return
     }
     if at >= 0x4300 && at < 0x4380 {
@@ -521,6 +642,7 @@ priv fn transfer(mut s: System, control: u64, at: u64, port: u64) {
 
 /// Runs the channels in `mask` to their end while the CPU waits.
 priv fn dma(mut s: System, mask: u64) {
+    if s.has_gsu { sync_gsu(mut s) }
     advance(mut s, 8)
     for n in 0..8u64 {
         if mask >> n & 1 == 0 { continue }
@@ -545,6 +667,7 @@ priv fn table_byte(mut s: System, n: u64) -> u64 {
     s.channels[n].table = (c.table + 1) & 0xFFFF
     s.h += 8
     s.apu_clocks += 8
+    if s.has_gsu && s.gsu.g { s.gsu_clocks += 8 }
     peek(s, c.bank << 16 | c.table).to_u64()
 }
 
@@ -572,6 +695,7 @@ priv fn hdma_start(mut s: System) {
 priv fn hdma_line(mut s: System) {
     s.h += 18
     s.apu_clocks += 18
+    if s.has_gsu && s.gsu.g { s.gsu_clocks += 18 }
     for n in 0..8u64 {
         if s.hdmaen >> n & 1 == 0 || !s.channels[n].active { continue }
         let c = s.channels[n]
@@ -588,6 +712,7 @@ priv fn hdma_line(mut s: System) {
                 transfer(mut s, c.control, at, c.port + UNIT[unit][i])
                 s.h += 8
                 s.apu_clocks += 8
+                if s.has_gsu && s.gsu.g { s.gsu_clocks += 8 }
             }
         }
         let lines = (c.lines + 0xFF) & 0xFF
